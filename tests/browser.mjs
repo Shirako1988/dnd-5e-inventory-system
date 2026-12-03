@@ -116,6 +116,124 @@ try{
  console.log('PASS: editor removes one resource and the last resource; quantity and removal survive reload');
  await mkdir('test-results',{recursive:true});await page.screenshot({path:'test-results/inventory-desktop.png',fullPage:true});
  await page.setViewportSize({width:390,height:844});await page.screenshot({path:'test-results/inventory-mobile.png',fullPage:true});
+ const buying=await browser.newPage({viewport:{width:1440,height:1000}});buying.on('pageerror',e=>errors.push(e.message));
+ await buying.addInitScript(()=>{
+  if(localStorage.getItem('purchase-seeded'))return;
+  const access={targetMode:'all',targetUserIds:[],depositMode:'all',depositUserIds:[],readMode:'all',readUserIds:[],writeMode:'all',writeUserIds:[]};
+  const bag=(id,name,sortIndex,currency,meta={})=>({id,name,ownerUid:null,type:'party',kind:'inventory',sortIndex,maxWeight:null,maxVolume:null,currentWeight:0.02*Object.values(currency).reduce((a,b)=>a+b,0),currentVolume:0,currentValue:0,itemCount:0,currency,access,targetAccessKeys:['__all__'],createdAt:1,updatedAt:1,...meta});
+  const coins={pp:0,gp:0,ep:0,sp:0,cp:0};
+  localStorage.setItem('dnd-inventory-bags',JSON.stringify([
+   bag('platinum','Platintasche',0,{...coins,pp:10},{itemCount:140}),
+   bag('mixed','Münzmischung',1,{...coins,pp:1,gp:2,cp:10000}),
+   bag('small','Kleiner Behälter',2,{...coins,pp:1},{kind:'container',maxWeight:0.05}),
+  ]));
+  localStorage.setItem('dnd-inventory-items',JSON.stringify([
+   {id:'chalk',bagId:'platinum',name:'Testkreide',quantity:140,weightPerUnit:null,volumePerUnit:null,valuePerUnit:null,description:'Altbestand',notes:'',category:'gear',createdBy:'local',updatedBy:'local',createdAt:1,updatedAt:1},
+  ]));
+  localStorage.setItem('purchase-seeded','1');
+ });
+ await buying.goto(origin);
+ await buying.getByRole('heading',{name:'Items in dieser Tasche'}).waitFor();
+ const purchaseItems=()=>buying.evaluate(()=>JSON.parse(localStorage.getItem('dnd-inventory-items')));
+ const purchaseBags=()=>buying.evaluate(()=>JSON.parse(localStorage.getItem('dnd-inventory-bags')));
+ const storedQuantity=quantity=>buying.waitForFunction(quantity=>JSON.parse(localStorage.getItem('dnd-inventory-items')).find(i=>i.id==='chalk').quantity===quantity,quantity);
+ const originalBag=(await purchaseBags())[0];
+ const qty=buying.getByRole('textbox',{name:'Menge für Testkreide',exact:true});
+ await qty.fill('');
+ assert.equal(await qty.inputValue(),'');
+ assert.equal((await purchaseItems())[0].quantity,140);
+ await qty.pressSequentially('17');
+ assert.equal((await purchaseItems())[0].quantity,140);
+ await qty.pressSequentially('0');
+ assert.equal((await purchaseItems())[0].quantity,140);
+ assert.deepEqual((await purchaseBags())[0],originalBag);
+ await buying.getByRole('heading',{name:'Items in dieser Tasche'}).click();
+ await storedQuantity(170);
+ assert.equal((await purchaseBags())[0].mutationVersion,1);
+ await qty.fill('0');await qty.press('Escape');await qty.press('Tab');
+ await qty.fill('');await qty.press('Tab');assert.equal(await qty.inputValue(),'170');
+ assert.equal((await purchaseBags())[0].mutationVersion,1);
+ await buying.getByRole('button',{name:'Mengenänderung rückgängig'}).click();
+ await storedQuantity(140);
+ console.log('PASS: quantity drafts write on blur only and support cancel, empty values and undo');
+
+ const itemName=buying.getByPlaceholder('z. B. Heiltrank, rope, longsword...');
+ const description=buying.getByLabel('Beschreibung',{exact:true});
+ const multiLine='Erste Zeile\nZweite Zeile mit **Details**';
+ await itemName.fill('Neuer Prüfgegenstand');
+ await description.fill(multiLine);
+ assert.equal(await description.evaluate(field=>field.tagName),'TEXTAREA');
+ assert.ok((await description.boundingBox()).width>(await itemName.boundingBox()).width);
+ await buying.getByRole('button',{name:'Item hinzufügen',exact:true}).click();
+ await buying.waitForFunction(()=>JSON.parse(localStorage.getItem('dnd-inventory-items')).some(i=>i.name==='Neuer Prüfgegenstand'));
+ assert.equal((await purchaseItems()).find(i=>i.name==='Neuer Prüfgegenstand').description,multiLine);
+ assert.deepEqual((await purchaseBags())[0].currency,originalBag.currency);
+ await buying.getByRole('button',{name:'Hinzufügen rückgängig'}).click();
+ await buying.waitForFunction(()=>JSON.parse(localStorage.getItem('dnd-inventory-items')).length===1);
+ console.log('PASS: multiline description, ordinary addition and undo without spending coins');
+
+ await buying.getByRole('button',{name:'Kaufen',exact:true}).click();
+ await itemName.fill('Neuer Prüfgegenstand');
+ await description.fill(multiLine);
+ const price=buying.getByLabel('Stückwert (GP)',{exact:true});
+ const preview=buying.getByRole('button',{name:'Zahlung ansehen'});
+ const dialogBuy=buying.getByRole('dialog',{name:'Kauf prüfen'});
+ const confirm=dialogBuy.getByRole('button',{name:'Kauf bestätigen'});
+ await preview.click();
+ await buying.getByRole('alert').filter({hasText:'Stückwert'}).waitFor();
+ await price.fill('1');
+ await preview.click();
+ await dialogBuy.getByText('Abzug 1 PP',{exact:true}).waitFor();
+ await dialogBuy.getByText('Rückgeld 9 GP',{exact:true}).waitFor();
+ assert.equal((await purchaseItems()).length,1);
+ assert.deepEqual((await purchaseBags())[0].currency,originalBag.currency);
+ await dialogBuy.getByRole('button',{name:'Abbrechen'}).click();
+ assert.equal(await description.inputValue(),multiLine);
+ await preview.click();await confirm.click();
+ await buying.getByRole('button',{name:'Kauf rückgängig'}).waitFor();
+ assert.deepEqual((await purchaseBags())[0].currency,{pp:9,gp:9,ep:0,sp:0,cp:0});
+ assert.equal((await purchaseItems()).find(i=>i.name==='Neuer Prüfgegenstand').description,multiLine);
+ const purchasedQty=buying.getByRole('textbox',{name:'Menge für Neuer Prüfgegenstand'});
+ await purchasedQty.fill('2');await purchasedQty.press('Enter');
+ await buying.waitForFunction(()=>JSON.parse(localStorage.getItem('dnd-inventory-items')).find(i=>i.name==='Neuer Prüfgegenstand')?.quantity===2);
+ await buying.getByRole('button',{name:'Mengenänderung rückgängig'}).click();
+ await buying.waitForFunction(()=>JSON.parse(localStorage.getItem('dnd-inventory-items')).find(i=>i.name==='Neuer Prüfgegenstand')?.quantity===1);
+ await buying.getByRole('button',{name:'Kauf rückgängig'}).click();
+ await buying.waitForFunction(()=>JSON.parse(localStorage.getItem('dnd-inventory-items')).length===1);
+ assert.deepEqual((await purchaseBags())[0].currency,originalBag.currency);
+ console.log('PASS: purchase preview, cancel and sequential atomic undo with platinum change');
+
+ await buying.getByRole('button',{name:/^Münzmischung\b/}).click();
+ await itemName.fill('Kleingeld-Prüfgegenstand');
+ await price.fill('1');await preview.click();
+ assert.equal(await dialogBuy.getByRole('radio').count(),3);
+ await dialogBuy.getByRole('radio',{name:/Kleingeld zuerst/}).check();
+ await dialogBuy.getByText('Abzug 100 CP',{exact:true}).waitFor();
+ await buying.setViewportSize({width:390,height:844});
+ const dialogBox=await dialogBuy.boundingBox();
+ assert.ok(dialogBox.x>=0&&dialogBox.x+dialogBox.width<=390);
+ await buying.screenshot({path:'test-results/purchase-mobile.png'});
+ await buying.setViewportSize({width:1440,height:1000});
+ await buying.screenshot({path:'test-results/purchase-desktop.png'});
+ await confirm.click();
+ await buying.getByRole('button',{name:'Kauf rückgängig'}).waitFor();
+ assert.deepEqual((await purchaseBags())[1].currency,{pp:1,gp:2,ep:0,sp:0,cp:9900});
+ await itemName.fill('Zu teurer Prüfgegenstand');
+ await price.fill('10000');await preview.click();
+ assert.ok(await confirm.isDisabled());
+ await dialogBuy.getByText(/Zu wenig Münzen/).waitFor();
+ await dialogBuy.getByRole('button',{name:'Abbrechen'}).click();
+ console.log('PASS: selectable mixed-wallet payments and insufficient funds');
+
+ await buying.getByRole('button',{name:/^Kleiner Behälter\b/}).click();
+ await itemName.fill('Prüfgegenstand für vollen Behälter');
+ await price.fill('1');await preview.click();await confirm.click();
+ await dialogBuy.getByRole('alert').filter({hasText:'genügend Kapazität'}).waitFor();
+ assert.deepEqual((await purchaseBags())[2].currency,{pp:1,gp:0,ep:0,sp:0,cp:0});
+ assert.ok(!(await purchaseItems()).some(i=>i.bagId==='small'));
+ await buying.close();
+ console.log('PASS: refunded coin weight respects capacity; failed purchase leaves no changes');
+
  const lobby=await browser.newPage({viewport:{width:1280,height:1000}});lobby.on('pageerror',e=>errors.push(e.message));
  await lobby.goto(origin+'tests/lobby.html');
  await lobby.getByRole('heading',{name:'Meine Kampagnen',exact:true}).waitFor();

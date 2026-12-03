@@ -5,6 +5,7 @@ import {initializeTestEnvironment,assertFails,assertSucceeds,type RulesTestEnvir
 import {doc,setDoc,getDoc,updateDoc,writeBatch,deleteDoc,onSnapshot,type Firestore} from 'firebase/firestore';
 import {assertUnchangedItemFields} from '../src/itemEditGuard';
 import {commitInventoryOperation} from '../src/inventoryStore';
+import {purchasePaymentOptions, settlePurchaseQuote, type PurchaseQuote} from '../src/purchase';
 import {joinCampaignMembership,openCampaignMembership,recoverOwnedCampaigns,setCampaignHidden} from '../src/campaignMembership';
 import {deleteCampaignData} from '../src/campaignDeletion';
 import type {Bag,InventoryItem} from '../src/App';
@@ -14,7 +15,7 @@ const access={targetMode:'all',targetUserIds:[],readMode:'all',readUserIds:[],wr
 const bag=(id:string):Bag=>({id,name:id,ownerUid:'player',kind:'inventory',maxWeight:null,maxVolume:null,sortIndex:0,createdAt:1,updatedAt:1,updatedBy:'dm',currentWeight:3,currentVolume:3,currentValue:30,itemCount:3,currency:pouch(0),access:access as any});
 const item=(id='goods'):InventoryItem=>({id,bagId:'a',name:'Ware',quantity:3,weightPerUnit:1,volumePerUnit:1,valuePerUnit:10,description:'',notes:'',category:'sale',createdBy:'dm',updatedBy:'dm',createdAt:1,updatedAt:1});
 const db=(user='player')=>env.authenticatedContext(user).firestore() as unknown as Firestore;
-before(async()=>{env=await initializeTestEnvironment({projectId:'demo-inventory',firestore:{host:'127.0.0.1',port:8080,rules:readFileSync('firestore-secure.rules','utf8')}});});
+before(async()=>{env=await initializeTestEnvironment({projectId:'demo-inventory',firestore:{rules:readFileSync('firestore-secure.rules','utf8')}});});
 after(async()=>{await env.cleanup();});
 beforeEach(async()=>{await env.clearFirestore();await env.withSecurityRulesDisabled(async ctx=>{const d=ctx.firestore();await d.doc(base).set({id:'c',name:'Testkampagne',dmUid:'dm',joinCode:'TEST',joinCodeSearch:'TEST'});for(const uid of ['dm','player','player2'])await d.doc(`${base}/members/${uid}`).set({uid,role:uid==='dm'?'dm':'player',displayName:uid,joinedAt:1,campaignName:'Testkampagne'});for(const id of ['a','b'])await d.doc(`${base}/bags/${id}`).set(bag(id));await d.doc(`${base}/items/goods`).set(item());});});
 test('player sale changes updatedBy after DM edit, including legacy summaries',async()=>{
@@ -25,6 +26,103 @@ test('read-only player cannot sell, edit, or withdraw; write batch fully rolls b
  await env.withSecurityRulesDisabled(async ctx=>{await ctx.firestore().doc(`${base}/bags/a`).update({'access.writeMode':'dm','access.depositMode':'dm'});});
  const d=db(),batch=writeBatch(d);batch.delete(doc(d,base,'items','goods'));batch.update(doc(d,base,'bags','a'),{currency:pouch(30),currentValue:0,itemCount:0,currentVolume:0,updatedBy:'player'});await assertFails(batch.commit());assert.equal((await getDoc(doc(d,base,'items','goods'))).data()?.quantity,3);await assertFails(updateDoc(doc(d,base,'bags','a'),{currency:pouch(5)}));
 });
+const platinumQuote: PurchaseQuote = { rate: 1, price: 100, wallet: { ...pouch(0), pp: 10 } };
+
+function buyWithPlatinum(d: Firestore, actor: string, id: string, resources: InventoryItem["resources"] = []) {
+  const [payment] = purchasePaymentOptions(platinumQuote.wallet, platinumQuote.price);
+  return commitInventoryOperation(d, 'c', actor, async (read) => {
+    const bag = await read.bag('a');
+    const campaign = await read.campaign();
+    const before = await read.item(id);
+    const { after } = settlePurchaseQuote(platinumQuote, payment, campaign?.tradeBuyMultiplier ?? 1, bag.currency);
+    const purchased = before
+      ? { ...before, quantity: before.quantity + 1 }
+      : { ...item(id), quantity: 1, resources };
+    return {
+      items: new Map([[id, purchased]]),
+      bags: new Map([[bag.id, {
+        currency: after, currentWeight: (bag.currentWeight ?? 0.2) + 1.16,
+        currentVolume: (bag.currentVolume ?? 0) + 1, currentValue: (bag.currentValue ?? 0) + 10,
+        itemCount: (bag.itemCount ?? 0) + 1,
+      }]]),
+      audit: { id: `buy-${id}-${actor}`, actorUid: actor, actorName: actor, type: 'item_purchased', targetId: id, message: 'Fixture purchase', createdAt: 2 },
+    };
+  });
+}
+
+test('a writable legacy bag can buy with change, restore its previous coins and remove the purchased resource item', async () => {
+  await env.withSecurityRulesDisabled(async (ctx) => {
+    const ref = ctx.firestore().doc(`${base}/bags/a`);
+    await ref.set({ id: 'a', name: 'a', kind: 'inventory', access, currency: { pp: 10 }, description: 'keep' });
+  });
+  const d = db();
+  const bagRef = doc(d, base, 'bags', 'a');
+  const itemRef = doc(d, base, 'items', 'purchase');
+  const resources: InventoryItem["resources"] = [{ id: 'uses', name: 'Uses', current: 3, maximum: 3, reset: 'none', recovery: 'all' }];
+  await assertSucceeds(buyWithPlatinum(d, 'player', 'purchase', resources));
+  const bought = (await getDoc(itemRef)).data()!;
+  const bagAfter = (await getDoc(bagRef)).data()!;
+  assert.equal(bought.quantity, 1);
+  assert.deepEqual(bought.resources, resources);
+  assert.equal(bought.resourceRevision, 1);
+  assert.deepEqual(bagAfter.currency, { ...pouch(9), pp: 9 });
+  assert.equal(bagAfter.itemCount, 1);
+  assert.equal(bagAfter.description, 'keep');
+  assert.equal((await getDoc(doc(d, base, 'auditLog', 'buy-purchase-player'))).exists(), true);
+
+  await assertSucceeds(commitInventoryOperation(d, 'c', 'player', async (read) => {
+    const bag = await read.bag('a');
+    await read.item('purchase');
+    return { items: new Map([['purchase', null]]), bags: new Map([[bag.id, {
+      currency: platinumQuote.wallet, itemCount: 0, currentWeight: 0.2, currentVolume: 0, currentValue: 0,
+    }]]) };
+  }));
+  assert.equal((await getDoc(itemRef)).exists(), false);
+  const restored = (await getDoc(bagRef)).data()!;
+  assert.deepEqual(restored.currency, platinumQuote.wallet);
+  assert.equal(restored.resourceRevision, 2);
+  assert.equal(restored.description, 'keep');
+});
+
+test('a deposit-only player purchase fails atomically, including item and audit writes', async () => {
+  await env.withSecurityRulesDisabled(async (ctx) => {
+    await ctx.firestore().doc(`${base}/bags/a`).update({ 'access.writeMode': 'dm', currency: platinumQuote.wallet });
+  });
+  const d = db();
+  await assertFails(buyWithPlatinum(d, 'player', 'purchase'));
+  assert.equal((await getDoc(doc(d, base, 'items', 'purchase'))).exists(), false);
+  assert.equal((await getDoc(doc(d, base, 'auditLog', 'buy-purchase-player'))).exists(), false);
+  assert.deepEqual((await getDoc(doc(d, base, 'bags', 'a'))).data()?.currency, platinumQuote.wallet);
+});
+
+test('two confirmations of the same balance charge once and retain the existing stack data', async () => {
+  await env.withSecurityRulesDisabled(async (ctx) => {
+    await ctx.firestore().doc(`${base}/bags/a`).update({ currency: platinumQuote.wallet, currentWeight: 3.2 });
+    await ctx.firestore().doc(`${base}/items/goods`).update({ description: 'Text mit\nZeilenumbruch' });
+  });
+  const outcomes = await Promise.allSettled([
+    buyWithPlatinum(db(), 'player', 'goods'), buyWithPlatinum(db('player2'), 'player2', 'goods'),
+  ]);
+  assert.equal(outcomes.filter((result) => result.status === 'fulfilled').length, 1);
+  const conflict = outcomes.find((result) => result.status === 'rejected');
+  assert.match(String(conflict?.reason), /geändert/);
+  const stored = (await getDoc(doc(db(), base, 'items', 'goods'))).data()!;
+  assert.equal(stored.quantity, 4);
+  assert.equal(stored.description, 'Text mit\nZeilenumbruch');
+  assert.deepEqual((await getDoc(doc(db(), base, 'bags', 'a'))).data()?.currency, { ...pouch(9), pp: 9 });
+});
+
+test('a market rate change rejects a previously quoted purchase with no writes', async () => {
+  await env.withSecurityRulesDisabled(async (ctx) => {
+    await ctx.firestore().doc(`${base}/bags/a`).update({ currency: platinumQuote.wallet });
+    await ctx.firestore().doc(base).update({ tradeBuyMultiplier: 1.5 });
+  });
+  const d = db();
+  await assert.rejects(buyWithPlatinum(d, 'player', 'purchase'), /geändert/);
+  assert.equal((await getDoc(doc(d, base, 'items', 'purchase'))).exists(), false);
+  assert.deepEqual((await getDoc(doc(d, base, 'bags', 'a'))).data()?.currency, platinumQuote.wallet);
+});
+
 test('old client writes to resource items fail for player AND DM; legacy items still work',async()=>{
  await env.withSecurityRulesDisabled(async ctx=>{await ctx.firestore().doc(`${base}/items/goods`).update({resourceVersion:1,resourceRevision:1,resources:[{id:'uses',name:'Uses',current:10,maximum:10,reset:'none',recovery:'all'}]});await ctx.firestore().doc(`${base}/items/legacy`).set(item('legacy'));});
  for(const uid of ['player','dm']){const d=db(uid);await assertFails(updateDoc(doc(d,base,'items','goods'),{quantity:2,updatedBy:uid}));await assertFails(deleteDoc(doc(d,base,'items','goods')));await assertSucceeds(updateDoc(doc(d,base,'items','legacy'),{quantity:2,updatedBy:uid}));}

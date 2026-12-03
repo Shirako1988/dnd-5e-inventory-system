@@ -178,15 +178,21 @@ service cloud.firestore {
         && validCurrency(request.resource.data);
     }
 
-    function saleSettlementChanged() {
-      // Summary fields may be absent/stale in legacy bags. Check the new shape;
-      // access still requires write permission, and the item writes are atomic.
-      return request.resource.data.diff(resource.data).affectedKeys().hasOnly(["currency", "currentWeight", "currentVolume", "currentValue", "itemCount", "updatedAt", "updatedBy", "mutationVersion", "resourceRevision"])
-        && validCurrency(request.resource.data)
-        && currencyCopper(request.resource.data) >= currencyCopper(resource.data)
-        && request.resource.data.currentValue is number && request.resource.data.currentValue >= 0
-        && request.resource.data.itemCount is number && request.resource.data.itemCount >= 0
-        && request.resource.data.currentVolume is number && request.resource.data.currentVolume >= 0;
+    function tradeSettlementChanged() {
+      let after = request.resource.data;
+      let before = resource.data;
+      // A sale or a purchase reversal raises the purse value. A purchase
+      // lowers it and must increase the inventory count in the same commit.
+      return after.diff(before).affectedKeys().hasOnly(["currency", "currentWeight", "currentVolume", "currentValue", "itemCount", "updatedAt", "updatedBy", "mutationVersion", "resourceRevision"])
+        && validCurrency(after)
+        && after.currentValue is number && after.currentValue >= 0
+        && after.itemCount is number && after.itemCount >= 0
+        && after.currentVolume is number && after.currentVolume >= 0
+        && (currencyCopper(after) >= currencyCopper(before)
+          || (after.updatedBy == request.auth.uid
+            && after.mutationVersion == before.get("mutationVersion", 0) + 1
+            && after.itemCount > before.get("itemCount", 0)
+            && after.currentWeight is number && after.currentWeight >= 0));
     }
 
     function resourceEnabled(data) {
@@ -337,7 +343,7 @@ service cloud.firestore {
               ])
               || onlyCapacityChanged()
               || currencyWithdrawalOrExchangeChanged()
-              || saleSettlementChanged()
+              || tradeSettlementChanged()
             ))
             || (canDepositBagData(campaignId, resource.data)
               && (onlyCapacityChanged() || currencyDepositChanged()))

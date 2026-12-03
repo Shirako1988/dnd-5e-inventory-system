@@ -1,6 +1,6 @@
 import { doc, runTransaction, type Firestore } from 'firebase/firestore';
 import { itemResources, resourceError } from './resources';
-import type { Bag, InventoryItem, AuditLogEntry } from './App';
+import type { Bag, Campaign, InventoryItem, AuditLogEntry } from './App';
 
 export type InventoryPlan = {
   items?: Map<string, InventoryItem | null>;
@@ -8,6 +8,7 @@ export type InventoryPlan = {
   audit?: AuditLogEntry | null;
 };
 export type InventoryReader = {
+  campaign: () => Promise<Campaign | null>;
   bag: (id: string) => Promise<Bag>;
   item: (id: string) => Promise<InventoryItem | null>;
 };
@@ -51,6 +52,11 @@ export async function commitInventoryOperation(db: Firestore, campaignId: string
   return runTransaction(db, async tx => {
     const oldBags = new Map<string, Bag>(), oldItems = new Map<string, InventoryItem | null>();
     const read: InventoryReader = {
+      campaign: async () => {
+        const snap = await tx.get(doc(db, 'campaigns', campaignId));
+        if (!snap.exists()) throw new Error('Kampagne wurde inzwischen entfernt.');
+        return { ...snap.data(), id: campaignId } as Campaign;
+      },
       bag: async id => {
         if (!oldBags.has(id)) {
           const snap = await tx.get(doc(db, 'campaigns', campaignId, 'bags', id));

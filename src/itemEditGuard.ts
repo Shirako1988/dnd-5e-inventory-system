@@ -2,7 +2,7 @@ import type { InventoryItem } from './App';
 
 // Firestore maps have no meaningful key order. Resource array order and every
 // stored value (including ids, notes and counters) must still match exactly.
-function sameStoredValue(left: unknown, right: unknown): boolean {
+export function sameStoredValue(left: unknown, right: unknown): boolean {
   if (left === right) return true;
   if (left === null || right === null || typeof left !== 'object' || typeof right !== 'object') return false;
   if (Array.isArray(left) || Array.isArray(right)) {

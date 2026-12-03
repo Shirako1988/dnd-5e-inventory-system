@@ -1,5 +1,9 @@
 import { CampaignDeleteDialog } from "./CampaignDeleteDialog";
-import { assertUnchangedItemFields } from "./itemEditGuard";
+import { assertUnchangedItemFields, sameStoredValue } from "./itemEditGuard";
+import ItemQuantityInput from "./ItemQuantityInput";
+import PurchaseDialog from "./PurchaseDialog";
+import { copperToCurrency, currencyKeys, currencyText, currencyToCopper, currencyValueInCopper, emptyCurrency, sameCurrency, type CurrencyKey, type CurrencyPouch } from "./currency";
+import { purchasePaymentOptions, purchasePriceInCopper, readPurchaseWallet, settlePurchaseQuote, type PaymentOption, type PurchaseQuote } from "./purchase";
 import { deleteCampaignData } from "./campaignDeletion";
 import { joinCampaignMembership, openCampaignMembership, recoverOwnedCampaigns, setCampaignHidden } from "./campaignMembership";
 import { ThumbnailImage } from "./ThumbnailImage";
@@ -284,9 +288,6 @@ type AccessMode = "all" | "dm" | "custom";
 type ItemCategory = "weapon" | "ammo" | "armor" | "shield" | "potion" | "scroll" | "tool" | "food" | "wealth" | "sale" | "vehicle" | "magic" | "gear" | "misc";
 type ItemSortKey = "custom" | "name" | "quantity" | "weightUnit" | "weightStack" | "volumeUnit" | "volumeStack" | "valueUnit" | "valueStack" | "createdAt" | "updatedAt";
 type SortDirection = "asc" | "desc";
-type CurrencyKey = "pp" | "gp" | "ep" | "sp" | "cp";
-type CurrencyPouch = Record<CurrencyKey, number>;
-
 const TARGET_ACCESS_ALL_KEY = "__all__";
 
 type BagAccess = {
@@ -390,6 +391,21 @@ export type InventoryItem = {
 };
 
 
+type PurchaseTarget = PurchaseQuote & {
+  scope: string;
+  item: InventoryItem;
+  bagName: string;
+  rateName: string;
+  options: PaymentOption[];
+};
+
+type ItemUndo = {
+  before: InventoryItem | null;
+  after: InventoryItem;
+  label: string;
+  currency?: { before: CurrencyPouch; after: CurrencyPouch };
+};
+
 type AuditLogCategory = "all" | "items" | "currency" | "bags" | "members" | "campaign" | "system";
 
 export type AuditLogEntry = {
@@ -474,6 +490,8 @@ function auditTypeLabel(type: string) {
     bag_updated: "Tasche geändert",
     bag_deleted: "Tasche gelöscht",
     item_created: "Item erstellt",
+    item_purchased: "Item gekauft",
+    item_undo: "Item-Aktion rückgängig",
     item_updated: "Item geändert",
     item_deleted: "Item gelöscht",
     item_moved: "Item übertragen",
@@ -909,8 +927,6 @@ function formatMultiplier(value: number) {
   return `×${formatNumber(value)}`;
 }
 
-const currencyKeys: CurrencyKey[] = ["pp", "gp", "ep", "sp", "cp"];
-const currencyValueInCopper: Record<CurrencyKey, number> = { pp: 1000, gp: 100, ep: 50, sp: 10, cp: 1 };
 const COIN_WEIGHT_LB = 0.02;
 const currencyDefs: Record<CurrencyKey, { label: string; short: string; icon: string }> = {
   pp: { label: "Platin", short: "PP", icon: "♕" },
@@ -919,10 +935,6 @@ const currencyDefs: Record<CurrencyKey, { label: string; short: string; icon: st
   sp: { label: "Silber", short: "SP", icon: "◐" },
   cp: { label: "Kupfer", short: "CP", icon: "◆" },
 };
-
-function emptyCurrency(): CurrencyPouch {
-  return { pp: 0, gp: 0, ep: 0, sp: 0, cp: 0 };
-}
 
 function normalizeCurrency(value: unknown): CurrencyPouch {
   const src = value && typeof value === "object" ? value as Partial<Record<CurrencyKey, unknown>> : {};
@@ -937,23 +949,6 @@ function normalizeCurrency(value: unknown): CurrencyPouch {
 
 function bagCurrency(bag: Bag | undefined | null): CurrencyPouch {
   return normalizeCurrency(bag?.currency);
-}
-
-function currencyToCopper(currency: CurrencyPouch): number {
-  return currencyKeys.reduce((sum, key) => sum + currency[key] * currencyValueInCopper[key], 0);
-}
-
-function copperToCurrency(totalCopper: number): CurrencyPouch {
-  let remaining = Math.max(0, Math.round(totalCopper));
-  const pp = Math.floor(remaining / currencyValueInCopper.pp);
-  remaining -= pp * currencyValueInCopper.pp;
-  const gp = Math.floor(remaining / currencyValueInCopper.gp);
-  remaining -= gp * currencyValueInCopper.gp;
-  const ep = Math.floor(remaining / currencyValueInCopper.ep);
-  remaining -= ep * currencyValueInCopper.ep;
-  const sp = Math.floor(remaining / currencyValueInCopper.sp);
-  remaining -= sp * currencyValueInCopper.sp;
-  return { pp, gp, ep, sp, cp: remaining };
 }
 
 function addCurrency(left: CurrencyPouch, right: CurrencyPouch): CurrencyPouch {
@@ -988,11 +983,6 @@ function normalizeCoinInput(value: string): number {
 
 function canSubtractCurrency(currency: CurrencyPouch, key: CurrencyKey, amount: number) {
   return amount > 0 && currency[key] >= amount;
-}
-
-function currencyText(currency: CurrencyPouch) {
-  const parts = currencyKeys.filter((key) => currency[key] > 0).map((key) => `${currency[key]} ${currencyDefs[key].short}`);
-  return parts.length ? parts.join(" · ") : "0 Münzen";
 }
 
 function currencyAuditState(currency: CurrencyPouch) {
@@ -1603,6 +1593,10 @@ export default function App() {
   const [deleteTarget, setDeleteTarget] = useState<DeleteTarget>(null);
   const [transferTarget, setTransferTarget] = useState<TransferTarget>(null);
   const [saleConfirmTarget, setSaleConfirmTarget] = useState<SaleConfirmTarget>(null);
+  const [itemFormMode, setItemFormMode] = useState<"add" | "buy">("add");
+  const [itemFormError, setItemFormError] = useState<string | null>(null);
+  const [purchaseTarget, setPurchaseTarget] = useState<PurchaseTarget | null>(null);
+  const [itemUndoHistory, setItemUndoHistory] = useState<Record<string, ItemUndo[]>>({});
   const [thumbnailTarget, setThumbnailTarget] = useState<ThumbnailTarget>(null);
   const [imageViewerTarget, setImageViewerTarget] = useState<ImageViewerTarget>(null);
   const [editingBagId, setEditingBagId] = useState<string | null>(null);
@@ -1954,6 +1948,8 @@ export default function App() {
   const isApplicant = firebaseConfigured && member?.role === "applicant";
   const isApprovedMember = !firebaseConfigured || member?.role === "dm" || member?.role === "player";
   const activeUid = userUid ?? localUserId;
+  const inventoryScope = JSON.stringify([activeCampaignId, activeUid]);
+  const itemUndoKey = (bagId: string) => JSON.stringify([inventoryScope, bagId]);
   const currentBagOrderStorageKey = bagOrderStorageKey(activeCampaignId, activeUid);
   const currentSelectedBagStorageKey = selectedBagStorageKey(activeCampaignId, activeUid);
   const currentCollapsedCategoriesStorageKey = collapsedCategoriesStorageKey(activeCampaignId, activeUid);
@@ -2737,6 +2733,7 @@ export default function App() {
   const depositTargetBags = useMemo(() => visibleBags.filter(canDepositBag), [visibleBags, isDm, activeUid]);
   const openableBagIds = useMemo(() => visibleBags.filter(canOpenBag).map((bag) => bag.id), [visibleBags, isDm, activeUid]);
   const selectedBag = visibleBags.find((bag) => bag.id === selectedBagId) ?? visibleBags[0];
+  const selectedItemUndo = selectedBag ? itemUndoHistory[itemUndoKey(selectedBag.id)]?.slice(-1)[0] : undefined;
   const selectedOpenableBagId = selectedBag && canOpenBag(selectedBag) ? selectedBag.id : "";
 
   useEffect(() => {
@@ -3797,8 +3794,8 @@ export default function App() {
   }
 
 
-  async function executeInventoryOperation(build: PlanBuilder): Promise<boolean> {
-    if (operationLock.current) return false;
+  async function executeInventoryOperation(build: PlanBuilder): Promise<InventoryPlan | null> {
+    if (operationLock.current) return null;
     operationLock.current = true;
     setOperationBusy(true);
     setOperationNotice("");
@@ -3811,6 +3808,7 @@ export default function App() {
         const oldBags = new Map(bags.map(b => [b.id, b]));
         const oldItems = new Map<string, InventoryItem | null>(items.map(i => [i.id, i]));
         plan = finalizePlan(await build({
+          campaign: async () => campaign,
           bag: async id => { const bag = oldBags.get(id); if (!bag) throw new Error("Inventar fehlt."); return structuredClone(bag); },
           item: async id => structuredClone(oldItems.get(id) ?? null),
         }), oldBags, oldItems, activeUid, Date.now());
@@ -3820,11 +3818,11 @@ export default function App() {
       if (plan.audit) addAuditLogLocally(plan.audit);
       setSyncStatus(firebaseConfigured ? "online" : "local");
       setRawSyncError(null);
-      return true;
+      return plan;
     } catch (error) {
       setSyncStatus("error");
       setSyncError(error instanceof Error ? error.message : "Die Änderung ist fehlgeschlagen. Es wurde nichts übernommen.");
-      return false;
+      return null;
     } finally { operationLock.current = false; setOperationBusy(false); }
   }
 
@@ -3844,36 +3842,163 @@ export default function App() {
   }
   function requireWrite(bag: Bag) { if (!canWriteBag(bag)) throw new Error("Keine Bearbeitungsrechte für dieses Inventar."); }
 
-  async function addItem() {
-    if (!selectedBag || !newItem.name.trim()) return;
-    const error = resourceError(newResources); if (error) { setSyncError(error); return; }
+  function resetItemForm() {
+    setNewItem({ name: "", quantity: "1", weightPerUnit: "", volumePerUnit: "", valuePerUnit: "", description: "", category: "gear" });
+    setNewResources([]);
+    setNewCatalogId(undefined);
+    setItemFormError(null);
+  }
+
+  async function submitNewItem() {
+    if (!selectedBag || !canWriteBag(selectedBag) || operationLock.current || !newItem.name.trim()) return;
+    setItemFormError(null);
+    const error = resourceError(newResources);
+    if (error) { setItemFormError(error); return; }
     const now = Date.now();
     const base: InventoryItem = {
-      id: "", bagId: selectedBag.id, name: newItem.name.trim(), quantity: normalizeItemQuantity(newItem.quantity, 1),
+      id: "", bagId: selectedBag.id, name: newItem.name.trim(),
+      quantity: itemFormMode === "buy" ? Number(newItem.quantity) : normalizeItemQuantity(newItem.quantity, 1),
       weightPerUnit: numberOrNull(newItem.weightPerUnit), volumePerUnit: numberOrNull(newItem.volumePerUnit), valuePerUnit: numberOrNull(newItem.valuePerUnit),
       description: newItem.description.trim(), notes: "", category: newItem.category, orderIndex: nextItemOrderIndex(selectedBag.id, newItem.category),
       imageUrl: "", imageZoom: DEFAULT_IMAGE_ZOOM, imagePositionX: DEFAULT_IMAGE_POSITION, imagePositionY: DEFAULT_IMAGE_POSITION,
       createdBy: activeUid, updatedBy: activeUid, createdAt: now, updatedAt: now,
       ...(newResources.length ? { resources: structuredClone(newResources) } : {}), ...(newCatalogId ? {catalogId: newCatalogId} : {}),
     };
-    const candidate = findStackMatch(items, base.bagId, base);
-    base.id = candidate?.id ?? stackDocumentId(base.bagId, base);
-    base.stackKey = itemStackKey(base);
-    const ok = await executeInventoryOperation(async read => {
-      const bag = await read.bag(base.bagId); requireWrite(bag);
-      const existing = await read.item(base.id);
-      if (existing && (existing.bagId !== bag.id || !isSameStackItem(existing, base))) throw new Error("Der Zielstapel hat sich geändert. Bitte erneut versuchen.");
-      const next = existing ? { ...existing, quantity: existing.quantity + base.quantity } : base;
-      return { items: new Map([[base.id, next]]), bags: new Map([[bag.id, totalsDelta(bag, {weight: totalWeight(base), volume: totalVolume(base), value: totalValue(base), count: base.quantity})]]),
-        audit: makeAuditLogEntry("item_created", `${base.quantity}x „${base.name}“ in „${bag.name}“ hinzugefügt.`, base.id) };
-    });
-    if (ok) { setNewItem({ name: "", quantity: "1", weightPerUnit: "", volumePerUnit: "", valuePerUnit: "", description: "", category: "gear" }); setNewResources([]); setNewCatalogId(undefined); }
+    if (itemFormMode === "buy") {
+      try {
+        if (!canOpenBag(selectedBag)) throw new Error("Du brauchst Zugriff auf die Münzen dieses Inventars.");
+        if (firebaseConfigured && activeItemsLoadedBagId !== selectedBag.id) throw new Error("Das Inventar wird noch geladen.");
+        if ((base.weightPerUnit ?? 0) < 0 || (base.volumePerUnit ?? 0) < 0
+          || !Number.isFinite(totalWeight(base)) || !Number.isFinite(totalVolume(base))) {
+          throw new Error("Gib ein nichtnegatives Gewicht und Volumen ein.");
+        }
+        const price = purchasePriceInCopper(base.valuePerUnit, base.quantity, tradeRates.buyMultiplier);
+        const wallet = readPurchaseWallet(selectedBag.currency);
+        setRawSyncError(null);
+        setPurchaseTarget({
+          scope: inventoryScope, item: base, bagName: selectedBag.name,
+          rateName: tradeRates.name, rate: tradeRates.buyMultiplier,
+          price, wallet, options: purchasePaymentOptions(wallet, price),
+        });
+      } catch (error) {
+        setItemFormError(error instanceof Error ? error.message : "Der Kauf konnte nicht vorbereitet werden.");
+      }
+      return;
+    }
+    await commitItemAddition(base);
   }
 
-  async function updateItem(id: string, patch: Partial<InventoryItem>, baseline?: InventoryItem): Promise<boolean> {
+  function rememberItemUndo(entry: ItemUndo) {
+    const key = itemUndoKey(entry.after.bagId);
+    setItemUndoHistory((history) => ({ ...history, [key]: [...(history[key] ?? []), entry] }));
+  }
+
+  async function commitItemAddition(draft: InventoryItem, payment?: { quote: PurchaseTarget; option: PaymentOption }) {
+    const candidate = findStackMatch(items, draft.bagId, draft);
+    const base = { ...draft, id: candidate?.id ?? stackDocumentId(draft.bagId, draft), stackKey: itemStackKey(draft) };
+    let previous: InventoryItem | null = null;
+    let currency: ItemUndo["currency"];
+    const plan = await executeInventoryOperation(async (read) => {
+      const bag = await read.bag(base.bagId);
+      requireWrite(bag);
+      let walletWeightDelta = 0;
+      if (payment) {
+        if (!canOpenBag(bag)) throw new Error("Du brauchst Zugriff auf die Münzen dieses Inventars.");
+        const { quote, option } = payment;
+        const liveRate = campaignTradeRates(await read.campaign()).buyMultiplier;
+        currency = settlePurchaseQuote(quote, option, liveRate, bag.currency);
+        walletWeightDelta = currencyWeight(currency.after) - currencyWeight(currency.before);
+      }
+
+      previous = await read.item(base.id);
+      if (previous && (previous.bagId !== bag.id || !isSameStackItem(previous, base))) {
+        throw new Error("Der Zielstapel hat sich geändert. Bitte erneut versuchen.");
+      }
+      const next = previous ? { ...previous, quantity: previous.quantity + base.quantity } : base;
+      const weightFallback = currency && getBagKind(bag) === "inventory" ? currencyWeight(currency.before) : bag.currentWeight;
+      const bagPatch: Partial<Bag> = totalsDelta({ ...bag, currentWeight: bag.currentWeight ?? weightFallback }, {
+        weight: totalWeight(base) + walletWeightDelta, volume: totalVolume(base), value: totalValue(base), count: base.quantity,
+      });
+      if (currency) bagPatch.currency = { ...bag.currency, ...currency.after };
+      const message = `${base.quantity}x „${base.name}“ in „${bag.name}“`;
+      const audit = payment && currency
+        ? makeAuditLogEntry("item_purchased", `${message} gekauft. Preis ${formatNumber(payment.quote.price / 100)} GP. Bezahlt ${currencyText(payment.option.paid)}. Rückgeld ${currencyText(payment.option.change)}. ${currencyAuditBeforeAfter(currency.before, currency.after)}`, base.id)
+        : makeAuditLogEntry("item_created", `${message} hinzugefügt.`, base.id);
+      return { items: new Map([[base.id, next]]), bags: new Map([[bag.id, bagPatch]]), audit };
+    });
+    const after = plan?.items?.get(base.id);
+    if (!after) return;
+    rememberItemUndo({ before: previous, after, label: payment ? "Kauf" : "Hinzufügen", currency });
+    if (payment) {
+      setPurchaseTarget(null);
+      setCurrencyUndoByBag((history) => {
+        const next = { ...history };
+        delete next[base.bagId];
+        return next;
+      });
+    }
+    resetItemForm();
+  }
+
+  function confirmPurchase(option: PaymentOption) {
+    if (!purchaseTarget || purchaseTarget.scope !== inventoryScope) return;
+    if (selectedBag?.id !== purchaseTarget.item.bagId) {
+      setRawSyncError("Das Zielinventar hat sich geändert. Bitte öffne die Vorschau erneut.");
+      return;
+    }
+    void commitItemAddition(purchaseTarget.item, { quote: purchaseTarget, option });
+  }
+
+  async function undoLastItemChange(bagId: string) {
+    const key = itemUndoKey(bagId);
+    const entries = itemUndoHistory[key] ?? [];
+    const entry = entries[entries.length - 1];
+    if (!entry) return;
+    const itemId = entry.after.id;
+    const plan = await executeInventoryOperation(async (read) => {
+      const bag = await read.bag(bagId);
+      requireWrite(bag);
+      const current = await read.item(itemId);
+      if (!current || !sameStoredValue(current, entry.after)) {
+        throw new Error("Der Gegenstand wurde seitdem geändert. Rückgängig wurde abgebrochen.");
+      }
+      if (entry.currency) {
+        if (!canOpenBag(bag)) throw new Error("Du brauchst Zugriff auf die Münzen dieses Inventars.");
+        if (!sameCurrency(readPurchaseWallet(bag.currency), entry.currency.after)) {
+          throw new Error("Der Münzbestand wurde seitdem geändert. Rückgängig wurde abgebrochen.");
+        }
+      }
+      const delta = { ...current, quantity: (entry.before?.quantity ?? 0) - current.quantity };
+      const walletWeightDelta = entry.currency ? currencyWeight(entry.currency.before) - currencyWeight(entry.currency.after) : 0;
+      const bagPatch: Partial<Bag> = totalsDelta(bag, {
+        weight: totalWeight(delta) + walletWeightDelta, volume: totalVolume(delta), value: totalValue(delta), count: delta.quantity,
+      });
+      if (entry.currency) bagPatch.currency = { ...bag.currency, ...entry.currency.before };
+      const restored = entry.before && { ...entry.before };
+      const money = entry.currency ? ` ${currencyAuditBeforeAfter(entry.currency.after, entry.currency.before)}` : "";
+      return {
+        items: new Map([[itemId, restored]]), bags: new Map([[bagId, bagPatch]]),
+        audit: makeAuditLogEntry("item_undo", `${entry.label} für „${current.name}“ rückgängig gemacht.${money}`, itemId),
+      };
+    });
+    if (!plan) return;
+    const restored = plan.items?.get(itemId);
+    const remaining = entries.slice(0, -1);
+    const earlier = [...remaining].reverse().find((action) => action.after.id === itemId);
+    // Keep an earlier undo usable when this undo restored exactly its item state.
+    if (earlier && restored && sameStoredValue(earlier.after, entry.before)) {
+      remaining[remaining.indexOf(earlier)] = { ...earlier, after: restored };
+    }
+    setItemUndoHistory((history) => ({ ...history, [key]: remaining }));
+    setOperationNotice(`${entry.label} rückgängig gemacht.`);
+  }
+
+  async function updateItem(id: string, patch: Partial<InventoryItem>, baseline?: InventoryItem, undoQuantity = false): Promise<boolean> {
     const expected = baseline ?? items.find(i => i.id === id); if (!expected) return false;
-    return executeInventoryOperation(async read => {
+    let previous: InventoryItem | null = null;
+    const plan = await executeInventoryOperation(async read => {
       const current = requireItem(await read.item(id), expected);
+      previous = current;
       // Compare the same defaults shown by the editor for legacy documents.
       const comparable = normalizeLiveItem(current, id, expected.updatedAt);
       // Explicit editor values must not silently overwrite a concurrent edit.
@@ -3889,8 +4014,17 @@ export default function App() {
       const bagPatches = new Map<string, Partial<Bag>>();
       if (target.id === bag.id) bagPatches.set(bag.id, totalsDelta(bag, {weight:nextTotals.weight-oldTotals.weight, volume:nextTotals.volume-oldTotals.volume, value:nextTotals.value-oldTotals.value, count:nextTotals.count-oldTotals.count}));
       else { bagPatches.set(bag.id, totalsDelta(bag, {weight:-oldTotals.weight, volume:-oldTotals.volume, value:-oldTotals.value, count:-oldTotals.count})); bagPatches.set(target.id, totalsDelta(target, nextTotals)); }
-      return { items:new Map([[id,next]]), bags:bagPatches, audit:makeAuditLogEntry("item_updated", `„${current.name}“ geändert. ${itemAuditDetails(current,next,bag.name,target.name)}${patch.resources ? " Ressourcen: " + next.resources!.map(r=>`${r.name} ${r.current}/${r.maximum}, ${restLabels[r.reset]}, ${r.recovery}`).join("; ") : ""}`,id) };
+      return { items:new Map([[id,next]]), bags:bagPatches, audit:makeAuditLogEntry(undoQuantity ? "item_quantity_changed" : "item_updated", `„${current.name}“ geändert. ${itemAuditDetails(current,next,bag.name,target.name)}${patch.resources ? " Ressourcen: " + next.resources!.map(r=>`${r.name} ${r.current}/${r.maximum}, ${restLabels[r.reset]}, ${r.recovery}`).join("; ") : ""}`,id) };
     });
+    const after = plan?.items?.get(id);
+    if (undoQuantity && after) rememberItemUndo({ before: previous, after, label: "Mengenänderung" });
+    return Boolean(plan);
+  }
+
+  function changeItemQuantity(item: InventoryItem, quantity: number) {
+    if (Number.isSafeInteger(quantity) && quantity >= 0 && quantity !== item.quantity) {
+      void updateItem(item.id, { quantity }, item, true);
+    }
   }
 
   async function saveThumbnailState(target: Exclude<ThumbnailTarget, null>, rawUrl: string, rawZoom: number, rawPositionX: number, rawPositionY: number) {
@@ -4230,6 +4364,8 @@ export default function App() {
   function resetLocalPrototype() {
     setBags(initialBags);
     setItems(initialItems);
+    setItemUndoHistory({});
+    setPurchaseTarget(null);
     setSelectedBagId(initialBags[0].id);
     setEditingBagId(null);
     setEditingItemId(null);
@@ -4772,13 +4908,22 @@ export default function App() {
               <div className={`rounded-3xl border p-3 shadow-xl ${panelClass}`}>
                 <div className="mb-4 flex flex-col gap-3 xl:flex-row xl:items-end xl:justify-between">
                   <div>
-                    <h3 className="flex items-center gap-2 text-lg font-black"><PackagePlus className="h-5 w-5" /> Item hinzufügen</h3>
-                    <p className={`text-sm ${mutedText}`}>{canWriteBag(selectedBag) ? "Werte leer lassen, wenn Gewicht, Volumen oder Preis unbekannt sind. Behälter blocken lokal bei Überfüllung; Inventare dürfen nach Variant Encumbrance überladen werden." : canOpenBag(selectedBag) ? "Du darfst diese Tasche öffnen, aber hier keine Items erstellen oder bearbeiten." : "Diese Tasche ist sichtbar, aber ihr Inhalt ist gesperrt."}</p>
+                    <h3 className="flex items-center gap-2 text-lg font-black"><PackagePlus className="h-5 w-5" /> {itemFormMode === "buy" ? "Item kaufen" : "Item hinzufügen"}</h3>
+                    <p className={`text-sm ${mutedText}`}>
+                      {canWriteBag(selectedBag)
+                        ? itemFormMode === "buy" ? "Der Kaufpreis ergibt sich aus Menge, Stückwert und Kaufkurs." : "Gewicht, Volumen und Wert sind optional."
+                        : canOpenBag(selectedBag) ? "Du darfst diese Tasche öffnen, aber hier keine Items erstellen oder bearbeiten." : "Diese Tasche ist sichtbar, aber ihr Inhalt ist gesperrt."}
+                    </p>
                   </div>
                   <input value={search} onChange={(event) => setSearch(event.target.value)} className={`rounded-xl border px-3 py-2 text-sm xl:w-72 ${inputClass}`} placeholder="In dieser Tasche suchen..." />
                 </div>
 
-                <div className="grid gap-2 md:grid-cols-2 xl:grid-cols-4">
+                <fieldset disabled={!canWriteBag(selectedBag) || operationBusy}>
+                  <div className="mb-3 flex flex-wrap gap-2" role="group" aria-label="Art der Item-Erfassung">
+                    <button type="button" className={itemFormMode === "add" ? primaryButton : secondaryButton} aria-pressed={itemFormMode === "add"} onClick={() => { setItemFormMode("add"); setItemFormError(null); }}>Hinzufügen</button>
+                    <button type="button" className={itemFormMode === "buy" ? primaryButton : secondaryButton} aria-pressed={itemFormMode === "buy"} onClick={() => { setItemFormMode("buy"); setItemFormError(null); }}>Kaufen</button>
+                  </div>
+                  <div className="grid gap-2 md:grid-cols-2 xl:grid-cols-4">
                   <Field label="Name / D&D-Katalog" mutedText={mutedText}>
                     <div className="relative">
                       <input
@@ -4821,14 +4966,27 @@ export default function App() {
                     </div>
                   </Field>
                   <Field label="Kategorie" mutedText={mutedText}><select disabled={!canWriteBag(selectedBag)} className={`w-full rounded-xl border px-3 py-2 text-sm ${inputClass}`} value={newItem.category} onChange={(e) => setNewItem((p) => ({ ...p, category: e.target.value as ItemCategory }))}>{categorySelectOptions()}</select></Field>
-                  <Field label="Menge" mutedText={mutedText}><input disabled={!canWriteBag(selectedBag)} className={`w-full rounded-xl border px-2 py-2 text-sm ${inputClass}`} placeholder="0" type="number" min="0" value={newItem.quantity} onChange={(e) => setNewItem((p) => ({ ...p, quantity: e.target.value }))} /></Field>
+                  <Field label="Menge" mutedText={mutedText}><input className={`w-full rounded-xl border px-2 py-2 text-sm ${inputClass}`} placeholder="0" type="number" min={itemFormMode === "buy" ? 1 : 0} value={newItem.quantity} onChange={(e) => setNewItem((p) => ({ ...p, quantity: e.target.value }))} /></Field>
                   <Field label="Gewicht" mutedText={mutedText}><input disabled={!canWriteBag(selectedBag)} className={`w-full rounded-xl border px-2 py-2 text-sm ${inputClass}`} placeholder="lb" type="number" step="0.01" value={newItem.weightPerUnit} onChange={(e) => setNewItem((p) => ({ ...p, weightPerUnit: e.target.value }))} /></Field>
                   <Field label="Volumen" mutedText={mutedText}><input disabled={!canWriteBag(selectedBag)} className={`w-full rounded-xl border px-2 py-2 text-sm ${inputClass}`} placeholder="0" type="number" step="0.01" value={newItem.volumePerUnit} onChange={(e) => setNewItem((p) => ({ ...p, volumePerUnit: e.target.value }))} /></Field>
-                  <Field label="Wert" mutedText={mutedText}><input disabled={!canWriteBag(selectedBag)} className={`w-full rounded-xl border px-2 py-2 text-sm ${inputClass}`} placeholder="gp" type="number" step="0.01" value={newItem.valuePerUnit} onChange={(e) => setNewItem((p) => ({ ...p, valuePerUnit: e.target.value }))} /></Field>
-                  <Field label="Beschreibung" mutedText={mutedText} className="md:col-span-2 xl:col-span-1"><input disabled={!canWriteBag(selectedBag)} className={`w-full rounded-xl border px-3 py-2 text-sm ${inputClass}`} placeholder="Kurze Beschreibung des Items" value={newItem.description} onChange={(e) => setNewItem((p) => ({ ...p, description: e.target.value }))} /></Field>
-                  <div className="flex items-end"><button className={`${primaryButton} w-full`} onClick={addItem} disabled={!canWriteBag(selectedBag) || operationBusy || !!resourceError(newResources)}><Plus className="h-4 w-4" /> Hinzufügen</button></div>
-                </div>
-                {canWriteBag(selectedBag) && <div className="mt-3"><ResourceEditor resources={newResources} onChange={setNewResources} inputClass={inputClass} buttonClass={secondaryButton}/></div>}
+                  <Field label={itemFormMode === "buy" ? "Stückwert (GP)" : "Wert"} mutedText={mutedText}><input className={`w-full rounded-xl border px-2 py-2 text-sm ${inputClass}`} placeholder="gp" type="number" step="0.01" value={newItem.valuePerUnit} onChange={(e) => setNewItem((p) => ({ ...p, valuePerUnit: e.target.value }))} /></Field>
+                    <Field label="Beschreibung" mutedText={mutedText} className="col-span-full">
+                      <textarea aria-label="Beschreibung" rows={4} className={`block min-h-24 w-full resize-y rounded-xl border px-3 py-2 text-sm ${inputClass}`} placeholder="Beschreibung des Items" value={newItem.description} onChange={(e) => setNewItem((p) => ({ ...p, description: e.target.value }))} />
+                    </Field>
+                  </div>
+                  {canWriteBag(selectedBag) && <div className="mt-3"><ResourceEditor resources={newResources} onChange={setNewResources} inputClass={inputClass} buttonClass={secondaryButton}/></div>}
+                  {itemFormError && <p role="alert" className="mt-3 rounded-xl border border-red-500/60 bg-red-950 p-3 text-sm text-red-100">{itemFormError}</p>}
+                  <div className="mt-3 flex flex-wrap justify-end gap-2">
+                    {selectedItemUndo && (
+                      <button type="button" className={secondaryButton} title={selectedItemUndo.after.name} onClick={() => undoLastItemChange(selectedBag.id)}>
+                        <History className="h-4 w-4" /> {selectedItemUndo.label} rückgängig
+                      </button>
+                    )}
+                    <button type="button" className={primaryButton} onClick={submitNewItem} disabled={!newItem.name.trim() || !!resourceError(newResources)}>
+                      {itemFormMode === "buy" ? <><Coins className="h-4 w-4" /> Zahlung ansehen</> : <><Plus className="h-4 w-4" /> Item hinzufügen</>}
+                    </button>
+                  </div>
+                </fieldset>
 
               </div>
 
@@ -4836,7 +4994,7 @@ export default function App() {
                 <div className="mb-4 flex flex-col gap-3 xl:flex-row xl:items-end xl:justify-between">
                   <div>
                     <h3 className="text-lg font-black">Items in dieser Tasche</h3>
-                    <p className={`text-sm ${mutedText}`}>Einzelwerte und Stackwerte mit direkter Mengenänderung.</p>
+                    <p className={`text-sm ${mutedText}`}>Neue Mengen werden beim Verlassen des Feldes gespeichert.</p>
                   </div>
                   <div className="flex flex-col gap-2 sm:flex-row sm:items-end">
                     <label className="space-y-1 text-xs">
@@ -5007,21 +5165,14 @@ export default function App() {
                                 <div className="flex flex-wrap items-center gap-2 2xl:justify-end">
                                   <div className={`grid h-10 shrink-0 grid-cols-[auto_28px_56px_28px] items-center gap-1 rounded-full border px-2 text-xs shadow-inner ${isDark ? "border-[#8d713e]/50 bg-[#2f2316]" : "border-[#9b7339]/35 bg-[#f1ddb3]"}`}>
                                     <span className="pr-1 font-semibold opacity-75">Menge</span>
-                                    <button disabled={!writable} className={`flex h-7 w-7 items-center justify-center rounded-full border transition hover:scale-105 disabled:opacity-30 ${isDark ? "border-[#8d713e]/60 bg-[#1a130d] hover:bg-[#3a2a16]" : "border-[#9b7339]/45 bg-[#fff8df] hover:bg-[#ead6a9]"}`} onClick={() => updateItem(item.id, { quantity: Math.max(0, item.quantity - 1) })} title="Menge verringern"><span className="relative -top-[2px] flex h-4 w-4 items-center justify-center text-lg font-black leading-none">−</span></button>
-                                    <input
+                                    <button disabled={!writable} className={`flex h-7 w-7 items-center justify-center rounded-full border transition hover:scale-105 disabled:opacity-30 ${isDark ? "border-[#8d713e]/60 bg-[#1a130d] hover:bg-[#3a2a16]" : "border-[#9b7339]/45 bg-[#fff8df] hover:bg-[#ead6a9]"}`} onClick={() => changeItemQuantity(item, item.quantity - 1)} title="Menge verringern"><span className="relative -top-[2px] flex h-4 w-4 items-center justify-center text-lg font-black leading-none">−</span></button>
+                                    <ItemQuantityInput
+                                      item={item}
                                       disabled={!writable}
                                       className={`h-7 w-[56px] rounded-lg border px-0 text-center text-sm font-black leading-none tabular-nums ${inputClass}`}
-                                      type="text"
-                                      inputMode="numeric"
-                                      pattern="[0-9]*"
-                                      value={item.quantity}
-                                      onChange={(event) => {
-                                        const onlyDigits = event.target.value.replace(/\D/g, "");
-                                        updateItem(item.id, { quantity: normalizeItemQuantity(onlyDigits, 0) });
-                                      }}
-                                      title="Menge direkt ändern"
+                                      onCommit={changeItemQuantity}
                                     />
-                                    <button disabled={!writable} className={`flex h-7 w-7 items-center justify-center rounded-full border transition hover:scale-105 disabled:opacity-30 ${isDark ? "border-[#8d713e]/60 bg-[#1a130d] hover:bg-[#3a2a16]" : "border-[#9b7339]/45 bg-[#fff8df] hover:bg-[#ead6a9]"}`} onClick={() => updateItem(item.id, { quantity: item.quantity + 1 })} title="Menge erhöhen"><span className="relative -top-[2px] flex h-4 w-4 items-center justify-center text-lg font-black leading-none">+</span></button>
+                                    <button disabled={!writable} className={`flex h-7 w-7 items-center justify-center rounded-full border transition hover:scale-105 disabled:opacity-30 ${isDark ? "border-[#8d713e]/60 bg-[#1a130d] hover:bg-[#3a2a16]" : "border-[#9b7339]/45 bg-[#fff8df] hover:bg-[#ead6a9]"}`} onClick={() => changeItemQuantity(item, item.quantity + 1)} title="Menge erhöhen"><span className="relative -top-[2px] flex h-4 w-4 items-center justify-center text-lg font-black leading-none">+</span></button>
                                   </div>
 
                                   <InlineItemValueStat label="Gewicht" unit="lb" single={item.weightPerUnit ?? 0} stack={totalWeight(item)} />
@@ -5077,6 +5228,26 @@ export default function App() {
       </main>
 
       {restConfirm && <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/80 p-4"><div role="dialog" aria-label="Rast bestätigen" className={`w-full max-w-lg space-y-4 rounded-2xl border p-5 ${panelClass}`}><h3 className="text-lg font-black">{restLabels[restConfirm.event]} — {bags.find(b=>b.id===restConfirm.bagId)?.name}</h3><p className="text-sm">Passende Ressourcen werden bis zum Maximum regeneriert. Würfel werden pro Exemplar geworfen. Long Rest schließt Short Rest ein; Dawn bleibt unabhängig.</p><p className="text-xs opacity-75">Bitte einmal pro tatsächlich vergangener Rast bzw. Morgendämmerung auslösen.</p><div className="flex flex-wrap justify-end gap-2"><button className={secondaryButton} disabled={operationBusy} onClick={()=>setRestConfirm(null)}>Abbrechen</button><button className={primaryButton} disabled={operationBusy} onClick={confirmInventoryRest}>Regenerieren</button></div></div></div>}
+
+      {purchaseTarget?.scope === inventoryScope && (
+        <PurchaseDialog
+          itemName={purchaseTarget.item.name}
+          quantity={purchaseTarget.item.quantity}
+          bagName={purchaseTarget.bagName}
+          price={purchaseTarget.price}
+          rateName={purchaseTarget.rateName}
+          rate={purchaseTarget.rate}
+          wallet={purchaseTarget.wallet}
+          options={purchaseTarget.options}
+          busy={operationBusy}
+          error={syncError}
+          panelClass={`${panelClass} ${isDark ? "text-[#f3e7c8]" : "text-[#2d2116]"}`}
+          primaryButton={primaryButton}
+          secondaryButton={secondaryButton}
+          onCancel={() => setPurchaseTarget(null)}
+          onConfirm={confirmPurchase}
+        />
+      )}
 
       {saleConfirmTarget && (() => {
         const saleBag = visibleBags.find((bag) => bag.id === saleConfirmTarget.bagId) ?? bags.find((bag) => bag.id === saleConfirmTarget.bagId);
