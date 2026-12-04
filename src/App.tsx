@@ -7,6 +7,7 @@ import { purchasePaymentOptions, purchasePriceInCopper, readPurchaseWallet, sett
 import { deleteCampaignData } from "./campaignDeletion";
 import { joinCampaignMembership, openCampaignMembership, recoverOwnedCampaigns, setCampaignHidden } from "./campaignMembership";
 import { ThumbnailImage } from "./ThumbnailImage";
+import PostimagesUploadButton from "./PostimagesUploadButton";
 import { itemResources, resourceSignature, resourceError, adjustResource, recoverResource, recoversAt, seededRandom, restLabels, type ItemResource, type RestEvent } from "./resources";
 import { commitInventoryOperation, finalizePlan, isResourceItem, type InventoryPlan, type PlanBuilder } from "./inventoryStore";
 import { ResourceEditor, ResourceControls } from "./ResourceEditor";
@@ -559,6 +560,16 @@ type ImageViewerTarget = {
   title: string;
   imageUrl: string;
 } | null;
+
+type SavedImageState = Pick<InventoryItem, "imageUrl" | "imageZoom" | "imagePositionX" | "imagePositionY" | "imageUpdatedAt" | "imageUpdatedBy">;
+
+function savedImageState(value: SavedImageState): SavedImageState {
+  return {
+    imageUrl: sanitizeImageUrl(value.imageUrl), imageZoom: sanitizeImageZoom(value.imageZoom),
+    imagePositionX: sanitizeImagePosition(value.imagePositionX), imagePositionY: sanitizeImagePosition(value.imagePositionY),
+    imageUpdatedAt: value.imageUpdatedAt, imageUpdatedBy: value.imageUpdatedBy,
+  };
+}
 
 type RepairPreview = {
   checkedBags: number;
@@ -1598,6 +1609,7 @@ export default function App() {
   const [purchaseTarget, setPurchaseTarget] = useState<PurchaseTarget | null>(null);
   const [itemUndoHistory, setItemUndoHistory] = useState<Record<string, ItemUndo[]>>({});
   const [thumbnailTarget, setThumbnailTarget] = useState<ThumbnailTarget>(null);
+  const [imageUndoHistory, setImageUndoHistory] = useState<Record<string, { before: SavedImageState; after: SavedImageState }>>({});
   const [imageViewerTarget, setImageViewerTarget] = useState<ImageViewerTarget>(null);
   const [editingBagId, setEditingBagId] = useState<string | null>(null);
   const [editingItemId, setEditingItemId] = useState<string | null>(null);
@@ -4027,24 +4039,45 @@ export default function App() {
     }
   }
 
-  async function saveThumbnailState(target: Exclude<ThumbnailTarget, null>, rawUrl: string, rawZoom: number, rawPositionX: number, rawPositionY: number) {
-    const imageUrl = sanitizeImageUrl(rawUrl);
-    const imageZoom = sanitizeImageZoom(rawZoom);
-    const imagePositionX = sanitizeImagePosition(rawPositionX);
-    const imagePositionY = sanitizeImagePosition(rawPositionY);
-    const timestamp = Date.now();
-    if (target.kind === "bag") {
-      const bag = bags.find((entry) => entry.id === target.id);
-      if (!bag || !canWriteBag(bag)) return;
-      await updateBag(target.id, { imageUrl, imageZoom, imagePositionX, imagePositionY, imageUpdatedAt: timestamp, imageUpdatedBy: activeUid } as Partial<Bag>, { silent: true });
-      logAction(imageUrl ? "bag_image_updated" : "bag_image_removed", `${member?.displayName ?? "Jemand"} hat das Bild von Tasche „${bag.name}“ ${imageUrl ? "gesetzt" : "entfernt"}.`, target.id);
-    } else {
-      const item = items.find((entry) => entry.id === target.id);
-      const bag = bags.find((entry) => entry.id === item?.bagId);
-      if (!item || !bag || !canWriteBag(bag)) return;
-      await updateItem(target.id, { imageUrl, imageZoom, imagePositionX, imagePositionY, imageUpdatedAt: timestamp, imageUpdatedBy: activeUid } as Partial<InventoryItem>);
-      logAction(imageUrl ? "item_image_updated" : "item_image_removed", `${member?.displayName ?? "Jemand"} hat das Bild von „${item.name}“ ${imageUrl ? "gesetzt" : "entfernt"}.`, target.id);
-    }
+  function imageUndoKey(target: Exclude<ThumbnailTarget, null>) {
+    return [activeCampaignId ?? "local", activeUid, target.kind, target.id].join(":");
+  }
+
+  async function saveThumbnailState(target: Exclude<ThumbnailTarget, null>, rawUrl: string, rawZoom: number, rawPositionX: number, rawPositionY: number, undo = false): Promise<boolean> {
+    const previous = target.kind === "bag" ? bags.find(b => b.id === target.id) : items.find(i => i.id === target.id);
+    if (!previous) return false;
+    const key = imageUndoKey(target);
+    const entry = imageUndoHistory[key];
+    if (undo && !entry) return false;
+    const before = savedImageState(previous);
+    const expected = undo ? entry.after : before;
+    const patch: SavedImageState = {
+      ...(undo ? entry.before : {
+        imageUrl: sanitizeImageUrl(rawUrl), imageZoom: sanitizeImageZoom(rawZoom),
+        imagePositionX: sanitizeImagePosition(rawPositionX), imagePositionY: sanitizeImagePosition(rawPositionY),
+      }),
+      imageUpdatedAt: Date.now(), imageUpdatedBy: activeUid,
+    };
+    const plan = await executeInventoryOperation(async read => {
+      const current = target.kind === "bag" ? await read.bag(target.id) : await read.item(target.id);
+      if (!current) throw new Error("Der Gegenstand wurde inzwischen entfernt.");
+      if (!sameStoredValue(savedImageState(current), expected)) throw new Error("Das Bild wurde inzwischen geändert. Bitte den Bilddialog erneut öffnen.");
+      const bag = target.kind === "bag" ? current as Bag : await read.bag((current as InventoryItem).bagId);
+      requireWrite(bag);
+      const audit = makeAuditLogEntry(undo ? "image_undo" : `${target.kind}_image_updated`, `Bild von „${current.name}“ ${undo ? "wiederhergestellt" : patch.imageUrl ? "gesetzt" : "entfernt"}.`, target.id);
+      if (target.kind === "bag") return { bags: new Map([[target.id, patch]]), audit };
+      const next = { ...current, ...patch } as InventoryItem;
+      next.stackKey = itemStackKey(next);
+      return { items: new Map([[target.id, next]]), bags: new Map([[bag.id, {}]]), audit };
+    });
+    if (!plan) return false;
+    setImageUndoHistory(history => {
+      const next = { ...history };
+      if (undo) delete next[key];
+      else next[key] = { before, after: savedImageState(patch) };
+      return next;
+    });
+    return true;
   }
 
   function requestItemTransfer(itemId: string, targetBagId: string) {
@@ -5405,6 +5438,7 @@ export default function App() {
         const editable = thumbnailTarget.kind === "bag" ? canWriteBag(targetBag) : canWriteBag(itemBag);
         return (
           <ThumbnailModal
+            key={`${activeCampaignId ?? "local"}:${thumbnailTarget.kind}:${thumbnailTarget.id}`}
             kind={thumbnailTarget.kind}
             targetName={targetName}
             imageUrl={currentUrl}
@@ -5412,6 +5446,7 @@ export default function App() {
             imagePositionX={currentPositionX}
             imagePositionY={currentPositionY}
             canEdit={editable}
+            canUndo={Boolean(imageUndoHistory[imageUndoKey(thumbnailTarget)])}
             panelClass={panelClass}
             inputClass={inputClass}
             primaryButton={primaryButton}
@@ -5421,7 +5456,11 @@ export default function App() {
             isDark={isDark}
             onClose={() => setThumbnailTarget(null)}
             onSave={async (url, zoom, positionX, positionY) => {
-              await saveThumbnailState(thumbnailTarget, url, zoom, positionX, positionY);
+              if (!await saveThumbnailState(thumbnailTarget, url, zoom, positionX, positionY)) throw new Error("Das Bild konnte nicht gespeichert werden. Prüfe die Fehlermeldung im Inventar und versuche es erneut.");
+              setThumbnailTarget(null);
+            }}
+            onUndo={async () => {
+              if (!await saveThumbnailState(thumbnailTarget, currentUrl, currentZoom, currentPositionX, currentPositionY, true)) throw new Error("Die Bildänderung konnte nicht rückgängig gemacht werden. Prüfe die Fehlermeldung im Inventar.");
               setThumbnailTarget(null);
             }}
           />
@@ -6096,12 +6135,13 @@ function ImageViewerModal({ target, panelClass, secondaryButton, mutedText, onCl
   );
 }
 
-function ThumbnailModal({ kind, targetName, imageUrl, imageZoom, imagePositionX, imagePositionY, canEdit, panelClass, inputClass, primaryButton, secondaryButton, dangerButton, mutedText, isDark, onClose, onSave }: { kind: "bag" | "item"; targetName: string; imageUrl?: string; imageZoom?: number; imagePositionX?: number; imagePositionY?: number; canEdit: boolean; panelClass: string; inputClass: string; primaryButton: string; secondaryButton: string; dangerButton: string; mutedText: string; isDark: boolean; onClose: () => void; onSave: (url: string, zoom: number, positionX: number, positionY: number) => Promise<void> | void }) {
+function ThumbnailModal({ kind, targetName, imageUrl, imageZoom, imagePositionX, imagePositionY, canEdit, canUndo, panelClass, inputClass, primaryButton, secondaryButton, dangerButton, mutedText, isDark, onClose, onSave, onUndo }: { kind: "bag" | "item"; targetName: string; imageUrl?: string; imageZoom?: number; imagePositionX?: number; imagePositionY?: number; canEdit: boolean; canUndo: boolean; panelClass: string; inputClass: string; primaryButton: string; secondaryButton: string; dangerButton: string; mutedText: string; isDark: boolean; onClose: () => void; onSave: (url: string, zoom: number, positionX: number, positionY: number) => Promise<void> | void; onUndo: () => Promise<void> }) {
   const [url, setUrl] = useState(imageUrl ?? "");
   const [zoom, setZoom] = useState<number>(sanitizeImageZoom(imageZoom));
   const [positionX, setPositionX] = useState<number>(sanitizeImagePosition(imagePositionX));
   const [positionY, setPositionY] = useState<number>(sanitizeImagePosition(imagePositionY));
   const [busy, setBusy] = useState(false);
+  const [saveError, setSaveError] = useState("");
   const previewRef = useRef<HTMLDivElement | null>(null);
   const dragState = useRef<{ pointerId: number; startX: number; startY: number; originX: number; originY: number } | null>(null);
   const cleanUrl = sanitizeImageUrl(url);
@@ -6119,11 +6159,22 @@ function ThumbnailModal({ kind, targetName, imageUrl, imageZoom, imagePositionX,
     const clean = sanitizeImageUrl(nextUrl);
     if (nextUrl.trim() && !clean) return;
     setBusy(true);
+    setSaveError("");
     try {
       await onSave(clean, zoom, positionX, positionY);
+    } catch (reason) {
+      setSaveError(reason instanceof Error ? reason.message : "Das Bild konnte nicht gespeichert werden.");
     } finally {
       setBusy(false);
     }
+  }
+
+  async function undoImage() {
+    setBusy(true);
+    setSaveError("");
+    try { await onUndo(); }
+    catch (reason) { setSaveError(reason instanceof Error ? reason.message : "Die Bildänderung konnte nicht rückgängig gemacht werden."); }
+    finally { setBusy(false); }
   }
 
   function resetView() {
@@ -6177,7 +6228,7 @@ function ThumbnailModal({ kind, targetName, imageUrl, imageZoom, imagePositionX,
 
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/80 p-4 backdrop-blur-sm">
-      <div className={`w-full max-w-4xl rounded-3xl border p-6 shadow-2xl ${panelClass}`}>
+      <div role="dialog" aria-modal="true" aria-label={`Bild für ${kind === "bag" ? "Tasche" : "Item"}`} className={`max-h-[calc(100dvh-2rem)] w-full max-w-4xl overflow-y-auto rounded-3xl border p-6 shadow-2xl ${panelClass}`}>
         <div className="mb-4 flex items-start justify-between gap-3">
           <div>
             <h2 className="flex items-center gap-2 text-xl font-black"><ImageIcon className="h-5 w-5" /> Bild für {kind === "bag" ? "Tasche" : "Item"}</h2>
@@ -6215,16 +6266,14 @@ function ThumbnailModal({ kind, targetName, imageUrl, imageZoom, imagePositionX,
 
           <div className="space-y-4">
             <div className={`rounded-2xl border border-current/10 p-3 text-sm ${mutedText}`}>
-              Lade dein Bild bei einem externen Bildhost hoch, kopiere den direkten Bildlink und füge ihn hier ein. Gespeichert wird nur die URL, keine Datei in Firebase.
+              Lade ein Bild hoch oder füge wie bisher einen direkten Bildlink ein. Ein neues Bild wird erst mit „Speichern“ im Inventar übernommen.
             </div>
-            <a
-              className={`${secondaryButton} w-full px-4 py-2`}
-              href="https://postimages.org/"
-              target="_blank"
-              rel="noreferrer"
-            >
-              <ExternalLink className="h-4 w-4" /> Bild bei Postimages hochladen
-            </a>
+            <PostimagesUploadButton
+              disabled={!canEdit || busy}
+              buttonClass={secondaryButton}
+              mutedText={mutedText}
+              onUploaded={(nextUrl) => { setUrl(nextUrl); resetView(); }}
+            />
             <label className="block space-y-1 text-xs">
               <span className={`block px-1 ${mutedText}`}>Direkte Bild-URL</span>
               <input
@@ -6267,8 +6316,10 @@ function ThumbnailModal({ kind, targetName, imageUrl, imageZoom, imagePositionX,
           </div>
         </div>
 
+        {saveError && <p role="alert" className="mt-4 rounded-xl border border-red-500/40 bg-red-950/30 px-3 py-2 text-sm text-red-100">{saveError}</p>}
         <div className="mt-5 flex flex-wrap justify-end gap-2">
           <button className={secondaryButton} onClick={onClose} disabled={busy}><X className="h-4 w-4" /> Abbrechen</button>
+          {canEdit && canUndo && <button className={`${secondaryButton} px-4 py-2`} onClick={undoImage} disabled={busy} title="Letzte Bildänderung dieser Sitzung rückgängig machen"><RotateCcw className="h-4 w-4" /> Bildänderung rückgängig</button>}
           {canEdit && cleanUrl && <button className={`${dangerButton} px-4 py-2`} onClick={() => save("")} disabled={busy}><Trash2 className="h-4 w-4" /> Entfernen</button>}
           {canEdit && <button className={`${primaryButton} px-4 py-2`} onClick={() => save(url)} disabled={busy || hasInvalidInput}><Save className="h-4 w-4" /> Speichern</button>}
         </div>

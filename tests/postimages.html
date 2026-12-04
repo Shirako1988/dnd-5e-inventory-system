@@ -1,0 +1,18 @@
+<!doctype html>
+<html lang="de"><meta charset="utf-8"><title>Postimages-Uploadtest</title>
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<body><div id="root"></div><script type="module">
+import React, { useState } from 'react';
+import { createRoot } from 'react-dom/client';
+import PostimagesUploadButton from '../src/PostimagesUploadButton.tsx';
+function Fixture() {
+  const [url, setUrl] = useState('');
+  return React.createElement('main', { style: { maxWidth: 650, margin: '3rem auto', fontFamily: 'sans-serif' } },
+    React.createElement('h1', null, 'Postimages-Uploadtest'),
+    React.createElement('p', null, 'Isolierter Test ohne Inventardaten oder Firebase-Verbindung.'),
+    React.createElement(PostimagesUploadButton, { disabled: new URLSearchParams(location.search).has('readonly'), buttonClass: '', mutedText: '', onUploaded: setUrl }),
+    React.createElement('label', null, 'Empfangener Bildlink', React.createElement('input', { value: url, readOnly: true, style: { width: '100%' } })),
+    url && React.createElement('img', { src: url, alt: 'Hochgeladenes Testbild', style: { maxWidth: '100%', maxHeight: 450 } }));
+}
+createRoot(document.getElementById('root')).render(React.createElement(Fixture));
+</script></body></html>

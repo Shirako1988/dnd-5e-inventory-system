@@ -206,6 +206,127 @@ try{
   await cachePage.close();
  }
 
+ const uploadPage=await browser.newPage({viewport:{width:1440,height:1050}});
+ uploadPage.on('pageerror',error=>errors.push(error.message));
+ await uploadPage.addInitScript(()=>{
+  if(localStorage.getItem('upload-seeded'))return;
+  const access={targetMode:'all',targetUserIds:[],depositMode:'all',depositUserIds:[],readMode:'all',readUserIds:[],writeMode:'all',writeUserIds:[]};
+  localStorage.setItem('dnd-inventory-bags',JSON.stringify([{id:'legacy-bag',name:'Altinventar',kind:'inventory',type:'party',ownerUid:null,sortIndex:0,maxWeight:null,maxVolume:null,currentWeight:3,currentVolume:0,currentValue:0,itemCount:3,currency:{pp:1,gp:2,ep:0,sp:0,cp:5},access,targetAccessKeys:['__all__'],imageUrl:'https://images.test/legacy-bag.png',imageZoom:1.3,imagePositionX:15,imagePositionY:81,createdAt:1,updatedAt:1}]));
+  localStorage.setItem('dnd-inventory-items',JSON.stringify([{id:'legacy-item',bagId:'legacy-bag',name:'Altbestand',quantity:3,weightPerUnit:1,volumePerUnit:0,valuePerUnit:0,description:'Vorhandene Beschreibung',notes:'Vorhandene Notizen',category:'tool',imageUrl:'https://images.test/legacy.png',imageZoom:1.6,imagePositionX:21,imagePositionY:71,resources:[{id:'uses',name:'Anwendungen',current:7,maximum:10,reset:'none',recovery:'all'}],createdBy:'local',updatedBy:'local',createdAt:1,updatedAt:1}]));
+  localStorage.setItem('upload-seeded','1');
+ });
+ const uploadContext=uploadPage.context();
+ for(const pattern of ['https://images.test/**','https://i.postimg.cc/**'])await uploadContext.route(pattern,route=>route.fulfill({status:200,headers:{'access-control-allow-origin':'*','content-type':'image/png'},body:Buffer.from(thumbnail,'base64')}));
+ const uploadedImage='https://i.postimg.cc/Test1234/Neues-Bild.png';
+ let popupMode='message';
+ let popupMessage=encodeURIComponent(`[url=https://postimg.cc/Test1234][img]${uploadedImage}[/img][/url]`);
+ await uploadContext.route(/^https:\/\/postimages\.org\/upload\?/,route=>{
+  const params=new URL(route.request().url()).searchParams;
+  const id=params.get('areaid');
+  const returnTo=decodeURIComponent(params.get('forumurl'));
+  const action=popupMode==='redirect'
+   ? `location.href=${JSON.stringify(returnTo)}+'#'+new URLSearchParams({postimage_id:${JSON.stringify(id)},postimage_text:decodeURIComponent(${JSON.stringify(popupMessage)})})`
+   : `opener.postMessage({id:${JSON.stringify(id)},message:${JSON.stringify(popupMessage)}},'*');window.close()`;
+  return route.fulfill({contentType:'text/html; charset=utf-8',body:`<!doctype html><meta charset="utf-8"><button onclick="${action.replaceAll('&','&amp;').replaceAll('"','&quot;')}">Testbild übernehmen</button>`});
+ });
+ await uploadPage.goto(origin);
+ await uploadPage.getByRole('heading',{name:'Items in dieser Tasche'}).waitFor();
+ const uploadItems=()=>uploadPage.evaluate(()=>JSON.parse(localStorage.getItem('dnd-inventory-items')));
+ const uploadBags=()=>uploadPage.evaluate(()=>JSON.parse(localStorage.getItem('dnd-inventory-bags')));
+ const originalImageItem=(await uploadItems())[0],originalImageBag=(await uploadBags())[0];
+ const imageFields=value=>[value.imageUrl,value.imageZoom,value.imagePositionX,value.imagePositionY];
+ const openImage=async()=>{await uploadPage.getByTitle('Bild für Altbestand ändern',{exact:true}).click();return uploadPage.getByRole('dialog',{name:'Bild für Item',exact:true});};
+ let imageDialog=await openImage();
+ assert.equal(await imageDialog.getByLabel('Direkte Bild-URL').inputValue(),originalImageItem.imageUrl);
+ assert.equal(await imageDialog.getByRole('slider').first().inputValue(),'1.6');
+ await imageDialog.getByRole('button',{name:'Abbrechen',exact:true}).click();
+ assert.deepEqual((await uploadItems())[0],originalImageItem);
+ console.log('PASS: existing external images and crop settings open without migration or data changes');
+
+ async function receiveImage(dialog){
+  const popupPromise=uploadPage.waitForEvent('popup');
+  await dialog.getByRole('button',{name:'Bild hochladen',exact:true}).click();
+  const popup=await popupPromise;
+  await popup.getByRole('button',{name:'Testbild übernehmen'}).click();
+  await dialog.getByRole('status').filter({hasText:'Bild übernommen'}).waitFor();
+ }
+ imageDialog=await openImage();
+ await receiveImage(imageDialog);
+ assert.equal(await imageDialog.getByLabel('Direkte Bild-URL').inputValue(),uploadedImage);
+ assert.equal(await imageDialog.getByRole('slider').first().inputValue(),'1');
+ assert.deepEqual((await uploadItems())[0],originalImageItem);
+ assert.deepEqual((await uploadBags())[0],originalImageBag);
+ await imageDialog.getByRole('button',{name:'Abbrechen',exact:true}).click();
+ assert.deepEqual((await uploadItems())[0],originalImageItem);
+ console.log('PASS: official popup response updates preview only; cancelling retains old image and all inventory data');
+
+ imageDialog=await openImage();
+ await uploadPage.evaluate(()=>{window.originalTestOpen=window.open;window.open=()=>null;});
+ await imageDialog.getByRole('button',{name:'Bild hochladen',exact:true}).click();
+ await imageDialog.getByRole('alert').filter({hasText:'blockiert'}).waitFor();
+ assert.equal(await imageDialog.getByLabel('Direkte Bild-URL').inputValue(),originalImageItem.imageUrl);
+ await uploadPage.evaluate(()=>{window.open=window.originalTestOpen;delete window.originalTestOpen;});
+ const closedPopupPromise=uploadPage.waitForEvent('popup');
+ await imageDialog.getByRole('button',{name:'Bild hochladen',exact:true}).click();
+ const closedPopup=await closedPopupPromise;
+ await imageDialog.getByRole('button',{name:'Upload abbrechen',exact:true}).click();
+ assert.ok(closedPopup.isClosed());
+ await imageDialog.getByRole('button',{name:'Abbrechen',exact:true}).click();
+ assert.deepEqual((await uploadItems())[0],originalImageItem);
+ console.log('PASS: blocked popups and cancelled uploads preserve existing images');
+
+ imageDialog=await openImage();
+ popupMode='redirect';
+ await receiveImage(imageDialog);
+ assert.equal(await imageDialog.getByLabel('Direkte Bild-URL').inputValue(),uploadedImage);
+ await imageDialog.getByRole('button',{name:'Speichern',exact:true}).click();
+ await imageDialog.waitFor({state:'hidden'});
+ let savedImageItem=(await uploadItems())[0];
+ assert.equal(savedImageItem.imageUrl,uploadedImage);
+ for(const key of ['quantity','resources','description','notes','weightPerUnit','valuePerUnit','bagId'])assert.deepEqual(savedImageItem[key],originalImageItem[key]);
+ assert.deepEqual((await uploadBags())[0].currency,originalImageBag.currency);
+ imageDialog=await openImage();
+ await imageDialog.getByRole('button',{name:'Bildänderung rückgängig',exact:true}).click();
+ await imageDialog.waitFor({state:'hidden'});
+ assert.deepEqual(imageFields((await uploadItems())[0]),imageFields(originalImageItem));
+ console.log('PASS: legacy redirect, explicit save and atomic image undo retain quantity, resources, coins and the original crop');
+
+ imageDialog=await openImage();
+ await imageDialog.getByLabel('Direkte Bild-URL').fill('https://images.test/manueller-link.png');
+ await imageDialog.getByRole('button',{name:'Speichern',exact:true}).click();
+ await imageDialog.waitFor({state:'hidden'});
+ await uploadPage.reload();
+ await uploadPage.getByRole('heading',{name:'Items in dieser Tasche'}).waitFor();
+ assert.equal((await uploadItems())[0].imageUrl,'https://images.test/manueller-link.png');
+ assert.deepEqual((await uploadItems())[0].resources,originalImageItem.resources);
+ console.log('PASS: manually entered image links from other hosts still save and survive reload');
+
+ popupMode='message';
+ await uploadPage.getByTitle('Bild für Tasche Altinventar ändern',{exact:true}).click();
+ const bagImageDialog=uploadPage.getByRole('dialog',{name:'Bild für Tasche',exact:true});
+ await receiveImage(bagImageDialog);
+ await uploadPage.setViewportSize({width:390,height:844});
+ assert.ok(await uploadPage.evaluate(()=>document.documentElement.scrollWidth<=window.innerWidth));
+ await bagImageDialog.getByRole('button',{name:'Speichern',exact:true}).scrollIntoViewIfNeeded();
+ await uploadPage.screenshot({path:'test-results/postimages-mobile.png'});
+ await bagImageDialog.getByRole('button',{name:'Speichern',exact:true}).click();
+ await bagImageDialog.waitFor({state:'hidden'});
+ assert.equal((await uploadBags())[0].imageUrl,uploadedImage);
+ await uploadPage.getByTitle('Bild für Tasche Altinventar ändern',{exact:true}).click();
+ await bagImageDialog.getByRole('button',{name:'Bildänderung rückgängig',exact:true}).click();
+ await bagImageDialog.waitFor({state:'hidden'});
+ assert.deepEqual(imageFields((await uploadBags())[0]),imageFields(originalImageBag));
+ assert.deepEqual((await uploadBags())[0].currency,originalImageBag.currency);
+ await uploadPage.setViewportSize({width:1440,height:1050});
+ await uploadPage.getByTitle('Bild für Tasche Altinventar ändern',{exact:true}).click();
+ await uploadPage.screenshot({path:'test-results/postimages-desktop.png'});
+ await bagImageDialog.getByRole('button',{name:'Abbrechen',exact:true}).click();
+ console.log('PASS: bag images support the same upload, mobile layout and safe undo');
+ await uploadPage.goto(origin+'tests/postimages.html?readonly');
+ assert.ok(await uploadPage.getByRole('button',{name:'Bild hochladen',exact:true}).isDisabled());
+ await uploadPage.close();
+ console.log('PASS: read-only image controls cannot start uploads');
+
  const buying=await browser.newPage({viewport:{width:1440,height:1000}});buying.on('pageerror',e=>errors.push(e.message));
  await buying.addInitScript(()=>{
   if(localStorage.getItem('purchase-seeded'))return;

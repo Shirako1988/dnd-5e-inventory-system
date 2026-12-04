@@ -310,3 +310,40 @@ test('read-only player still cannot remove resources',async()=>{
  const d=db();await assertFails(commitInventoryOperation(d,'c','player',async read=>{const current=(await read.item('goods'))!,b=await read.bag('a');return {items:new Map([['goods',{...current,resources:[]}]]),bags:new Map([[b.id,{}]])};}));
  assert.equal((await getDoc(doc(d,base,'items','goods'))).data()?.resources[0].current,7);
 });
+
+test('image replacement and restoration work with existing rules and preserve legacy inventory data',async()=>{
+ const oldImage={imageUrl:'https://existing-host.test/old.png',imageZoom:1.6,imagePositionX:21,imagePositionY:71};
+ await env.withSecurityRulesDisabled(async ctx=>{
+  await ctx.firestore().doc(`${base}/bags/a`).update(oldImage);
+  await ctx.firestore().doc(`${base}/items/goods`).update({...oldImage,resourceVersion:1,resourceRevision:1,resources:[{id:'uses',name:'Uses',current:7,maximum:10,reset:'none',recovery:'all'}]});
+ });
+ const d=db(),itemRef=doc(d,base,'items','goods'),bagRef=doc(d,base,'bags','a');
+ const beforeItem=(await getDoc(itemRef)).data()!,beforeBag=(await getDoc(bagRef)).data()!;
+ for(const picture of [{imageUrl:'https://i.postimg.cc/Test1234/new.png',imageZoom:1,imagePositionX:50,imagePositionY:50},oldImage]){
+  await assertSucceeds(commitInventoryOperation(d,'c','player',async read=>{
+   const current=(await read.item('goods'))!,b=await read.bag('a');
+   return {items:new Map([['goods',{...current,...picture,imageUpdatedAt:Date.now(),imageUpdatedBy:'player'}]]),bags:new Map([[b.id,{}]])};
+  }));
+  await assertSucceeds(commitInventoryOperation(d,'c','player',async read=>{
+   const b=await read.bag('a');return {bags:new Map([[b.id,{...picture,imageUpdatedAt:Date.now(),imageUpdatedBy:'player'}]])};
+  }));
+ }
+ const afterItem=(await getDoc(itemRef)).data()!,afterBag=(await getDoc(bagRef)).data()!;
+ for(const key of ['quantity','resources','description','notes','weightPerUnit','valuePerUnit','bagId'])assert.deepEqual(afterItem[key],beforeItem[key]);
+ for(const key of ['currency','currentWeight','currentVolume','currentValue','itemCount','access'])assert.deepEqual(afterBag[key],beforeBag[key]);
+ for(const [key,value] of Object.entries(oldImage)){assert.deepEqual(afterItem[key],value);assert.deepEqual(afterBag[key],value);}
+});
+
+test('read-only membership cannot replace either item or bag images',async()=>{
+ await env.withSecurityRulesDisabled(async ctx=>{await ctx.firestore().doc(`${base}/bags/a`).update({'access.writeMode':'dm','access.depositMode':'dm'});});
+ const d=db(),itemRef=doc(d,base,'items','goods'),bagRef=doc(d,base,'bags','a');
+ const beforeItem=(await getDoc(itemRef)).data(),beforeBag=(await getDoc(bagRef)).data();
+ await assertFails(commitInventoryOperation(d,'c','player',async read=>{
+  const current=(await read.item('goods'))!,b=await read.bag('a');
+  return {items:new Map([['goods',{...current,imageUrl:'https://i.postimg.cc/Test/new.png'}]]),bags:new Map([[b.id,{}]])};
+ }));
+ await assertFails(commitInventoryOperation(d,'c','player',async read=>{
+  const b=await read.bag('a');return {bags:new Map([[b.id,{imageUrl:'https://i.postimg.cc/Test/new.png'}]])};
+ }));
+ assert.deepEqual((await getDoc(itemRef)).data(),beforeItem);assert.deepEqual((await getDoc(bagRef)).data(),beforeBag);
+});
