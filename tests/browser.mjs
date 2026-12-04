@@ -116,6 +116,96 @@ try{
  console.log('PASS: editor removes one resource and the last resource; quantity and removal survive reload');
  await mkdir('test-results',{recursive:true});await page.screenshot({path:'test-results/inventory-desktop.png',fullPage:true});
  await page.setViewportSize({width:390,height:844});await page.screenshot({path:'test-results/inventory-mobile.png',fullPage:true});
+ const cachePage=await browser.newPage({viewport:{width:1600,height:1750}});
+ cachePage.on('pageerror',error=>errors.push(error.message));
+ const cacheUrl='https://images.test/local-thumbnail.png';
+ const expiredUrl='https://images.test/expired-thumbnail.png';
+ const legacyUrl='https://images.test/legacy-thumbnail.png';
+ const setupUrl=origin+'thumbnail-cache-fixture';
+ await cachePage.route(setupUrl,route=>route.fulfill({contentType:'text/html',body:'<!doctype html>'}));
+ await cachePage.goto(setupUrl);
+ const cacheSeedTime=await cachePage.evaluate(async ({thumbnail,cacheUrl,expiredUrl,legacyUrl})=>{
+  const access={targetMode:'all',targetUserIds:[],depositMode:'all',depositUserIds:[],readMode:'all',readUserIds:[],writeMode:'all',writeUserIds:[]};
+  const bag=(index,imageUrl)=>({id:`thumb-${index}`,name:`Bildtest ${index}`,sortIndex:index,imageUrl,ownerUid:null,type:'party',kind:'inventory',maxWeight:null,maxVolume:null,currentWeight:0,currentVolume:0,currentValue:0,itemCount:0,access,targetAccessKeys:['__all__'],createdAt:1,updatedAt:1});
+  localStorage.setItem('dnd-inventory-bags',JSON.stringify([
+   ...Array.from({length:4},(_,i)=>bag(i,`https://images.test/slow-${i}.png`)),bag(4,cacheUrl),
+  ]));
+  localStorage.setItem('dnd-inventory-items','[]');
+  const db=await new Promise((resolve,reject)=>{
+   const request=indexedDB.open('inventory-thumbnails-v1',1);
+   request.onupgradeneeded=()=>request.result.createObjectStore('images',{keyPath:'url'});
+   request.onsuccess=()=>resolve(request.result);request.onerror=()=>reject(request.error);
+  });
+  const now=Date.now(),day=86400000;
+  const blob=new Blob([Uint8Array.from(atob(thumbnail),char=>char.charCodeAt(0))],{type:'image/png'});
+  const recent={blob,createdAt:now-90*day,lastUsedAt:now-59*day};
+  await new Promise((resolve,reject)=>{
+   const tx=db.transaction('images','readwrite'),store=tx.objectStore('images');
+   store.put({url:cacheUrl,...recent});
+   store.put({url:expiredUrl,...recent,lastUsedAt:now-61*day});
+   store.put({url:legacyUrl,blob,createdAt:now-90*day});
+   for(let i=0;i<203;i++)store.put({url:`https://images.test/stored-${i}.png`,...recent});
+   tx.oncomplete=resolve;tx.onabort=()=>reject(tx.error);
+  });
+  db.close();
+  return now;
+ },{thumbnail,cacheUrl,expiredUrl,legacyUrl});
+
+ const requests=[];
+ let finishSlowDownloads;
+ const slowDownloads=new Promise(resolve=>{finishSlowDownloads=resolve;});
+ await cachePage.route('https://images.test/**',async route=>{
+  const url=route.request().url();
+  requests.push(url);
+  if(url.includes('/slow-'))await slowDownloads;
+  try {
+   await route.fulfill({status:200,headers:{'access-control-allow-origin':'*','content-type':'image/png'},body:Buffer.from(thumbnail,'base64')});
+  } catch(error) {
+   if(!cachePage.isClosed())throw error;
+  }
+ });
+ try {
+  await cachePage.goto(origin);
+  await cachePage.getByRole('heading',{name:'Bildtest 4',exact:true}).waitFor();
+  await cachePage.waitForFunction(()=>{
+   const image=document.querySelector('button[title="Bild für Tasche Bildtest 4 ändern"] img');
+   return image?.src.startsWith('blob:')&&image.complete&&image.naturalWidth>0;
+  },null,{timeout:8000});
+  assert.equal(requests.filter(url=>url.includes('/slow-')).length,4);
+  assert.ok(!requests.includes(cacheUrl));
+  console.log('PASS: cached previews appear while four original downloads are waiting');
+
+  finishSlowDownloads();
+  const cacheState=await cachePage.evaluate(async ({cacheUrl,expiredUrl,legacyUrl,cacheSeedTime})=>{
+   const db=await new Promise((resolve,reject)=>{
+    const request=indexedDB.open('inventory-thumbnails-v1',1);
+    request.onsuccess=()=>resolve(request.result);request.onerror=()=>reject(request.error);
+   });
+   const read=request=>new Promise((resolve,reject)=>{request.onsuccess=()=>resolve(request.result);request.onerror=()=>reject(request.error);});
+   const deadline=Date.now()+8000;
+   try {
+    while(true){
+     const store=db.transaction('images').objectStore('images');
+     const [cached,expired,legacy,count]=await Promise.all([read(store.get(cacheUrl)),read(store.get(expiredUrl)),read(store.get(legacyUrl)),read(store.count())]);
+     const checked={version:db.version,lastUsedAt:cached?.lastUsedAt,createdAt:cached?.createdAt,hasExpired:Boolean(expired),legacyLastUsedAt:legacy?.lastUsedAt,count};
+     if(cached?.lastUsedAt>=cacheSeedTime && !expired && legacy?.lastUsedAt>=cacheSeedTime && count===209 || Date.now()>deadline)return checked;
+     await new Promise(resolve=>setTimeout(resolve,50));
+    }
+   } finally {db.close();}
+  },{cacheUrl,expiredUrl,legacyUrl,cacheSeedTime});
+  assert.equal(cacheState.version,1);
+  assert.equal(cacheState.createdAt,cacheSeedTime-90*86400000);
+  assert.ok(cacheState.lastUsedAt>=cacheSeedTime);
+  assert.ok(cacheState.legacyLastUsedAt>=cacheSeedTime);
+  assert.equal(cacheState.hasExpired,false);
+  assert.equal(cacheState.count,209);
+  assert.ok(!requests.includes(cacheUrl));
+  console.log('PASS: cache hits renew 60-day inactivity, old records are retained, and more than 200 previews survive');
+ } finally {
+  finishSlowDownloads();
+  await cachePage.close();
+ }
+
  const buying=await browser.newPage({viewport:{width:1440,height:1000}});buying.on('pageerror',e=>errors.push(e.message));
  await buying.addInitScript(()=>{
   if(localStorage.getItem('purchase-seeded'))return;
