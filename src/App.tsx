@@ -8,6 +8,9 @@ import { deleteCampaignData } from "./campaignDeletion";
 import { joinCampaignMembership, openCampaignMembership, recoverOwnedCampaigns, setCampaignHidden } from "./campaignMembership";
 import { ThumbnailImage } from "./ThumbnailImage";
 import PostimagesUploadButton from "./PostimagesUploadButton";
+import AuditLogDialog from "./AuditLogDialog";
+import { auditCategoryFromType, type AuditLogCategory, type AuditLogEntry } from "./auditLog";
+export type { AuditLogEntry } from "./auditLog";
 import { itemResources, resourceSignature, resourceError, adjustResource, recoverResource, recoversAt, seededRandom, restLabels, type ItemResource, type RestEvent } from "./resources";
 import { commitInventoryOperation, finalizePlan, isResourceItem, type InventoryPlan, type PlanBuilder } from "./inventoryStore";
 import { ResourceEditor, ResourceControls } from "./ResourceEditor";
@@ -407,19 +410,6 @@ type ItemUndo = {
   currency?: { before: CurrencyPouch; after: CurrencyPouch };
 };
 
-type AuditLogCategory = "all" | "items" | "currency" | "bags" | "members" | "campaign" | "system";
-
-export type AuditLogEntry = {
-  id: string;
-  actorUid: string;
-  actorName: string;
-  type: string;
-  category?: AuditLogCategory;
-  targetId: string | null;
-  message: string;
-  createdAt: number;
-};
-
 
 type CampaignBackup = {
   schema: "dnd_inventory_manager_backup_v1" | "dnd_inventory_manager_backup_v2";
@@ -447,70 +437,6 @@ type RestoreCandidate = {
   fileName: string;
   warnings: string[];
 };
-
-const auditCategoryOptions: { key: AuditLogCategory; label: string }[] = [
-  { key: "all", label: "Alle" },
-  { key: "items", label: "Items" },
-  { key: "currency", label: "Münzen" },
-  { key: "bags", label: "Taschen" },
-  { key: "members", label: "Mitglieder" },
-  { key: "campaign", label: "Kampagne" },
-  { key: "system", label: "System" },
-];
-
-function auditCategoryFromType(type: string): AuditLogCategory {
-  if (type.startsWith("item_")) return "items";
-  if (type.startsWith("currency_")) return "currency";
-  if (type.startsWith("bag_")) return "bags";
-  if (type.startsWith("member_")) return "members";
-  if (type.startsWith("campaign_")) return "campaign";
-  return "system";
-}
-
-function auditCategoryLabel(category: AuditLogCategory | undefined) {
-  const normalized = category && category !== "all" ? category : "system";
-  return auditCategoryOptions.find((entry) => entry.key === normalized)?.label ?? "System";
-}
-
-function auditTypeLabel(type: string) {
-  const labels: Record<string, string> = {
-    campaign_created: "Kampagne erstellt",
-    campaign_repaired: "Daten repariert",
-    campaign_deleted: "Kampagne gelöscht",
-    campaign_backup_exported: "Backup exportiert",
-    campaign_backup_mirror_connected: "Backup-Mirror verbunden",
-    campaign_backup_mirror_disconnected: "Backup-Mirror getrennt",
-    campaign_backup_import_selected: "Backup-Import vorbereitet",
-    campaign_backup_imported: "Backup wiederhergestellt",
-    campaign_trade_rates_updated: "Handelskurs geändert",
-    member_join_requested: "Beitritt angefragt",
-    member_approved: "Spieler bestätigt",
-    member_removed: "Spieler entfernt",
-    join_code_rotated: "Join-Code erneuert",
-    bag_created: "Tasche erstellt",
-    bag_updated: "Tasche geändert",
-    bag_deleted: "Tasche gelöscht",
-    item_created: "Item erstellt",
-    item_purchased: "Item gekauft",
-    item_undo: "Item-Aktion rückgängig",
-    item_updated: "Item geändert",
-    item_deleted: "Item gelöscht",
-    item_moved: "Item übertragen",
-    item_stacked: "Item gestackt",
-    item_quantity_changed: "Menge geändert",
-    item_resource_used: "Ressource verbraucht",
-    item_resource_restored: "Ressource wiederhergestellt",
-    item_reordered: "Item sortiert",
-    item_sold: "Verkaufsgut verkauft",
-    currency_added: "Münzen hinzugefügt",
-    currency_removed: "Münzen entnommen",
-    currency_converted: "Münzen gewechselt",
-    currency_transferred: "Münzen übertragen",
-    currency_undo: "Münzen zurückgesetzt",
-    currency_updated: "Münzen geändert",
-  };
-  return labels[type] ?? type.replace(/_/g, " ");
-}
 
 export type UserCampaignSummary = {
   hidden?: boolean;
@@ -1562,6 +1488,8 @@ export default function App() {
   const [auditLogOpen, setAuditLogOpen] = useState(false);
   const [auditLogLimit, setAuditLogLimit] = useState(50);
   const [auditLogFullyLoaded, setAuditLogFullyLoaded] = useState(false);
+  const [auditLogLoading, setAuditLogLoading] = useState(false);
+  const [auditLogError, setAuditLogError] = useState<string | null>(null);
   const [auditLogCategoryFilter, setAuditLogCategoryFilter] = useState<AuditLogCategory>("all");
   const [auditLogActorFilter, setAuditLogActorFilter] = useState("all");
   const [auditLogSearch, setAuditLogSearch] = useState("");
@@ -1920,15 +1848,20 @@ export default function App() {
     if (!firebaseConfigured || !firebaseDb || !activeCampaignId || !campaignAccessReady || (member?.role !== "dm" && member?.role !== "player")) return;
 
     const cappedLimit = Math.min(500, Math.max(50, auditLogLimit));
+    setAuditLogLoading(true);
+    setAuditLogError(null);
     const unsubscribe = onSnapshot(
       query(collection(firebaseDb, "campaigns", activeCampaignId, "auditLog"), orderBy("createdAt", "desc"), limit(cappedLimit)),
       (snapshot) => {
         setAuditLog(snapshot.docs.map((entry) => entry.data() as AuditLogEntry));
         setAuditLogFullyLoaded(snapshot.docs.length < cappedLimit || cappedLimit >= 500);
+        setAuditLogLoading(false);
         setSyncStatus("online");
       },
       (error) => {
         console.warn("Aktivitätslog konnte nicht geladen werden", error.message);
+        setAuditLogLoading(false);
+        setAuditLogError(error.message);
         setSyncStatus("error");
         setSyncError(error.message);
       },
@@ -3316,25 +3249,6 @@ export default function App() {
     }
   }
 
-  function auditBadgeClass(entry: AuditLogEntry) {
-    const category = entry.category ?? auditCategoryFromType(entry.type);
-    if (category === "items") return isDark ? "border-sky-700/50 bg-sky-950/40 text-sky-100" : "border-sky-800/20 bg-sky-100 text-sky-950";
-    if (category === "currency") return isDark ? "border-yellow-700/50 bg-yellow-950/35 text-yellow-100" : "border-yellow-800/20 bg-yellow-100 text-yellow-950";
-    if (category === "bags") return isDark ? "border-amber-700/50 bg-amber-950/35 text-amber-100" : "border-amber-800/20 bg-amber-100 text-amber-950";
-    if (category === "members") return isDark ? "border-emerald-700/50 bg-emerald-950/35 text-emerald-100" : "border-emerald-800/20 bg-emerald-100 text-emerald-950";
-    if (category === "campaign") return isDark ? "border-purple-700/50 bg-purple-950/35 text-purple-100" : "border-purple-800/20 bg-purple-100 text-purple-950";
-    return isDark ? "border-zinc-700/50 bg-zinc-950/35 text-zinc-100" : "border-zinc-800/20 bg-zinc-100 text-zinc-950";
-  }
-
-  function auditMatchesFilters(entry: AuditLogEntry) {
-    const category = entry.category ?? auditCategoryFromType(entry.type);
-    if (auditLogCategoryFilter !== "all" && category !== auditLogCategoryFilter) return false;
-    if (auditLogActorFilter !== "all" && entry.actorUid !== auditLogActorFilter) return false;
-    const searchText = normalizeSearchText(auditLogSearch);
-    if (!searchText) return true;
-    return normalizeSearchText(`${entry.message} ${entry.actorName} ${entry.type} ${auditTypeLabel(entry.type)} ${auditCategoryLabel(category)}`).includes(searchText);
-  }
-
   function stableRepairStringify(value: unknown): string {
     if (value === undefined) return "null";
     if (value === null) return "null";
@@ -4414,25 +4328,22 @@ export default function App() {
   }
 
   const selectedTotals = selectedBag ? (canOpenBag(selectedBag) ? bagTotals.get(selectedBag.id) : getBagCapacityTotals(selectedBag)) : undefined;
-  const auditActors = useMemo(() => {
-    const map = new Map<string, string>();
-    for (const entry of auditLog) map.set(entry.actorUid, entry.actorName || "Unbekannt");
-    return Array.from(map.entries()).sort((a, b) => a[1].localeCompare(b[1], "de", { sensitivity: "base" }));
-  }, [auditLog]);
-  const filteredAuditLog = useMemo(() => auditLog.filter(auditMatchesFilters), [auditLog, auditLogCategoryFilter, auditLogActorFilter, auditLogSearch]);
-
   function openAuditLogModal() {
-    setAuditLog([]);
+    if (firebaseConfigured) setAuditLog([]);
     setAuditLogLimit(50);
-    setAuditLogFullyLoaded(false);
+    setAuditLogFullyLoaded(!firebaseConfigured);
+    setAuditLogLoading(firebaseConfigured);
+    setAuditLogError(null);
     setAuditLogOpen(true);
   }
 
   function closeAuditLogModal() {
     setAuditLogOpen(false);
-    setAuditLog([]);
+    if (firebaseConfigured) setAuditLog([]);
     setAuditLogLimit(50);
     setAuditLogFullyLoaded(false);
+    setAuditLogLoading(false);
+    setAuditLogError(null);
   }
 
   const diagnosticRows = useMemo(() => {
@@ -4866,15 +4777,13 @@ export default function App() {
             </div>
           )}
 
-          {firebaseConfigured && (
-            <div className={`mt-4 rounded-2xl border p-3 text-sm ${isDark ? "border-[#7b6237]/35 bg-[#1d150e]/70" : "border-[#9b7339]/25 bg-[#fff8df]/70"}`}>
-              <div className="flex items-center justify-between gap-2 font-black">
-                <span className="flex items-center gap-2"><History className="h-4 w-4" /> Aktivitätslog</span>
-                <button className={`${secondaryButton} px-2 py-1 text-xs`} onClick={openAuditLogModal}>Öffnen</button>
-              </div>
-              <div className={`mt-2 text-xs ${mutedText}`}>Wird erst im großen Fenster geladen, um Firestore-Reads zu sparen.</div>
+          <div className={`mt-4 rounded-2xl border p-3 text-sm ${isDark ? "border-[#7b6237]/35 bg-[#1d150e]/70" : "border-[#9b7339]/25 bg-[#fff8df]/70"}`}>
+            <div className="flex items-center justify-between gap-2 font-black">
+              <span className="flex items-center gap-2"><History className="h-4 w-4" /> Aktivitätslog</span>
+              <button className={`${secondaryButton} px-2 py-1 text-xs`} onClick={openAuditLogModal} aria-label="Aktivitätslog öffnen">Öffnen</button>
             </div>
-          )}
+            <div className={`mt-2 text-xs ${mutedText}`}>Items, Münzen und weitere Aktionen im Überblick.</div>
+          </div>
         </aside>
 
         <div
@@ -5478,65 +5387,22 @@ export default function App() {
       )}
 
       {auditLogOpen && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/80 p-4 backdrop-blur-sm">
-          <div className={`flex max-h-[90vh] w-full max-w-6xl flex-col rounded-3xl border p-5 shadow-2xl ${panelClass}`}>
-            <div className="mb-4 flex items-center justify-between gap-3">
-              <div>
-                <h3 className="flex items-center gap-2 text-2xl font-black"><History className="h-6 w-6" /> Aktivitätslog</h3>
-                <p className={`text-sm ${mutedText}`}>{filteredAuditLog.length} von {auditLog.length} geladenen Einträgen · Limit {auditLogLimit}/500 · neueste zuerst</p>
-              </div>
-              <button className={secondaryButton} onClick={closeAuditLogModal}><X className="h-4 w-4" /> Schließen</button>
-            </div>
-            <div className={`mb-4 grid gap-3 rounded-2xl border p-3 text-sm md:grid-cols-[1fr_1fr_2fr_auto] ${isDark ? "border-[#7b6237]/35 bg-[#1d150e]/70" : "border-[#9b7339]/25 bg-[#fff8df]/70"}`}>
-              <label className="space-y-1 text-xs">
-                <span className={mutedText}>Kategorie</span>
-                <select className={`w-full rounded-xl border px-2 py-2 text-sm ${inputClass}`} value={auditLogCategoryFilter} onChange={(e) => setAuditLogCategoryFilter(e.target.value as AuditLogCategory)}>
-                  {auditCategoryOptions.map((option) => <option key={option.key} value={option.key}>{option.label}</option>)}
-                </select>
-              </label>
-              <label className="space-y-1 text-xs">
-                <span className={mutedText}>Akteur</span>
-                <select className={`w-full rounded-xl border px-2 py-2 text-sm ${inputClass}`} value={auditLogActorFilter} onChange={(e) => setAuditLogActorFilter(e.target.value)}>
-                  <option value="all">Alle</option>
-                  {auditActors.map(([uid, name]) => <option key={uid} value={uid}>{name}</option>)}
-                </select>
-              </label>
-              <label className="space-y-1 text-xs">
-                <span className={mutedText}>Suche</span>
-                <input className={`w-full rounded-xl border px-3 py-2 text-sm ${inputClass}`} value={auditLogSearch} onChange={(e) => setAuditLogSearch(e.target.value)} placeholder="z. B. Heiltrank, Münzen, Tasche, Spielername..." />
-              </label>
-              <button className={`${secondaryButton} self-end`} onClick={() => { setAuditLogCategoryFilter("all"); setAuditLogActorFilter("all"); setAuditLogSearch(""); }}>Filter zurücksetzen</button>
-            </div>
-            <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
-              <div className={`text-xs ${mutedText}`}>Auditlog wird erst geladen, wenn dieses Fenster offen ist. Jeder Klick auf „Mehr laden“ erhöht das Limit um 50 bis maximal 500.</div>
-              <button className={secondaryButton} onClick={() => setAuditLogLimit((prev) => Math.min(500, prev + 50))} disabled={auditLogFullyLoaded || auditLogLimit >= 500}>
-                <Plus className="h-4 w-4" /> Mehr laden
-              </button>
-            </div>
-            <div className="min-h-0 flex-1 overflow-auto pr-2">
-              {filteredAuditLog.length === 0 ? (
-                <div className={`rounded-2xl border border-current/10 p-6 text-center ${mutedText}`}>Keine passenden Aktionen gefunden.</div>
-              ) : (
-                <div className="space-y-2">
-                  {filteredAuditLog.map((entry) => (
-                    <div key={entry.id} className={`rounded-2xl border p-3 text-sm ${isDark ? "border-[#7b6237]/35 bg-[#1d150e]/70" : "border-[#9b7339]/25 bg-[#fff8df]/70"}`}>
-                      <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
-                        <div className="flex flex-wrap items-center gap-2">
-                          <span className="font-black">{entry.actorName}</span>
-                          <span className={`rounded-full border px-2 py-0.5 text-[11px] font-black ${auditBadgeClass(entry)}`}>{auditCategoryLabel(entry.category ?? auditCategoryFromType(entry.type))}</span>
-                          <span className={`rounded-full border border-current/15 px-2 py-0.5 text-[11px] font-bold ${mutedText}`}>{auditTypeLabel(entry.type)}</span>
-                        </div>
-                        <div className={`font-mono text-xs ${mutedText}`}>{formatTimestamp(entry.createdAt)}</div>
-                      </div>
-                      <div>{entry.message}</div>
-                      <div className={`mt-1 text-xs ${mutedText}`}>Typ: {entry.type}{entry.targetId ? ` · Ziel: ${entry.targetId}` : ""}</div>
-                    </div>
-                  ))}
-                </div>
-              )}
-            </div>
-          </div>
-        </div>
+        <AuditLogDialog
+          entries={auditLog}
+          limit={auditLogLimit}
+          fullyLoaded={auditLogFullyLoaded}
+          loading={auditLogLoading}
+          error={auditLogError}
+          filters={{ category: auditLogCategoryFilter, actorUid: auditLogActorFilter, search: auditLogSearch }}
+          onFiltersChange={(filters) => { setAuditLogCategoryFilter(filters.category); setAuditLogActorFilter(filters.actorUid); setAuditLogSearch(filters.search); }}
+          onLoadMore={() => setAuditLogLimit((previous) => Math.min(500, previous + 50))}
+          onClose={closeAuditLogModal}
+          isDark={isDark}
+          panelClass={panelClass}
+          inputClass={inputClass}
+          secondaryButton={secondaryButton}
+          mutedText={mutedText}
+        />
       )}
 
       {repairModalOpen && repairPreview && (
