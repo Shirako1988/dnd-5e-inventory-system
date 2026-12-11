@@ -1,3 +1,5 @@
+import { canRejoin, cargoWeight, checkCapacity, hasLinks, limitingParent, linkReason, rebuildLinks, resolveLinks, splitForLink } from "./inventoryLinks";
+import { readInventoryBackup, verifyBackupLinks } from "./inventoryBackup";
 import { CampaignDeleteDialog } from "./CampaignDeleteDialog";
 import { assertUnchangedItemFields, sameStoredValue } from "./itemEditGuard";
 import ItemQuantityInput from "./ItemQuantityInput";
@@ -12,11 +14,12 @@ import AuditLogDialog from "./AuditLogDialog";
 import { auditCategoryFromType, type AuditLogCategory, type AuditLogEntry } from "./auditLog";
 export type { AuditLogEntry } from "./auditLog";
 import { itemResources, resourceSignature, resourceError, adjustResource, recoverResource, recoversAt, seededRandom, restLabels, type ItemResource, type RestEvent } from "./resources";
-import { commitInventoryOperation, finalizePlan, isResourceItem, type InventoryPlan, type PlanBuilder } from "./inventoryStore";
+import { commitInventoryOperation, finalizePlan, isResourceItem, type InventoryPlan, type InventoryReader, type PlanBuilder } from "./inventoryStore";
 import { ResourceEditor, ResourceControls } from "./ResourceEditor";
 import { catalogResources } from "./catalogResources";
 import React, { useEffect, useMemo, useRef, useState, type CSSProperties } from "react";
 import {
+  Link2,
   Backpack,
   Boxes,
   Moon,
@@ -340,6 +343,12 @@ export type Bag = {
   maxWeight: number | null;
   maxVolume: number | null;
   currentWeight?: number;
+  parentLink?: { bagId: string; itemId: string } | null;
+  linkedWeights?: Record<string, number>;
+  linkedDepths?: Record<string, number>;
+  linkedTotal?: number;
+  linkRevision?: number;
+  linkChanges?: string[];
   currentVolume?: number;
   currentValue?: number;
   itemCount?: number;
@@ -366,6 +375,7 @@ export type Bag = {
 };
 
 export type InventoryItem = {
+  linkedBagId?: string;
   resources?: ItemResource[];
   resourceVersion?: number;
   resourceRevision?: number;
@@ -412,11 +422,11 @@ type ItemUndo = {
 
 
 type CampaignBackup = {
-  schema: "dnd_inventory_manager_backup_v1" | "dnd_inventory_manager_backup_v2";
+  schema: "dnd_inventory_manager_backup_v1" | "dnd_inventory_manager_backup_v2" | "dnd_inventory_manager_backup_v3";
   exportedAt: number;
   exportedBy: { uid: string; displayName: string; role: MemberRole | "local" };
   reason: "manual_export" | "mirror_auto" | "mirror_manual";
-  app: { name: "DND Inventory Manager"; backupVersion: 1 | 2 };
+  app: { name: "DND Inventory Manager"; backupVersion: 1 | 2 | 3 };
   campaign: Campaign | null;
   member: CampaignMember | null;
   members: CampaignMember[];
@@ -498,6 +508,7 @@ function savedImageState(value: SavedImageState): SavedImageState {
 }
 
 type RepairPreview = {
+  baseline: Bag[];
   checkedBags: number;
   checkedItems: number;
   checkedMembers: number;
@@ -639,12 +650,13 @@ function downloadJsonFile(filename: string, payload: unknown) {
 function validateCampaignBackupPayload(payload: unknown): CampaignBackup {
   if (!payload || typeof payload !== "object") throw new Error("Die Datei enthält kein gültiges JSON-Objekt.");
   const backup = payload as Partial<CampaignBackup>;
-  if (backup.schema !== "dnd_inventory_manager_backup_v1" && backup.schema !== "dnd_inventory_manager_backup_v2") throw new Error("Diese Datei ist kein DND-Inventory-Backup oder nutzt ein unbekanntes Format.");
+  if (backup.schema !== "dnd_inventory_manager_backup_v1" && backup.schema !== "dnd_inventory_manager_backup_v2" && backup.schema !== "dnd_inventory_manager_backup_v3") throw new Error("Diese Datei ist kein DND-Inventory-Backup oder nutzt ein unbekanntes Format.");
   if (!backup.campaign || typeof backup.campaign.name !== "string") throw new Error("Im Backup fehlt die Kampagne.");
   if (!Array.isArray(backup.members)) throw new Error("Im Backup fehlt die Mitgliederliste.");
   if (!Array.isArray(backup.bags)) throw new Error("Im Backup fehlen die Taschen.");
   if (!Array.isArray(backup.items)) throw new Error("Im Backup fehlen die Items.");
   for (const item of backup.items) { if (item.resources !== undefined) { if (!Array.isArray(item.resources)) throw new Error("Ungültige Ressourcen im Backup."); const error=resourceError(item.resources); if(error) throw new Error(`${item.name}: ${error}`); } }
+  verifyBackupLinks({bags:backup.bags, items:backup.items},backup.schema === "dnd_inventory_manager_backup_v3");
   if (!Array.isArray(backup.auditLog)) backup.auditLog = [];
   if (!backup.localState) {
     backup.localState = { selectedBagId: "", bagOrderIds: [], itemSortKey: "custom", itemSortDirection: "asc", collapsedCategoryKeys: [] };
@@ -731,10 +743,10 @@ const initialBags: Bag[] = [
     sortIndex: 0,
     maxWeight: 1200,
     maxVolume: 800,
-    currentWeight: 0,
-    currentVolume: 0,
-    currentValue: 0,
-    itemCount: 0,
+    currentWeight: 20,
+    currentVolume: 12,
+    currentValue: 2,
+    itemCount: 2,
     currency: emptyCurrency(),
     permissions: { read: ["all"], write: ["all"] },
     access: publicBagAccess(),
@@ -1055,6 +1067,7 @@ function stackComparableNumber(value: number | null | undefined) {
 }
 
 function itemStackKey(item: Pick<InventoryItem, "name" | "weightPerUnit" | "volumePerUnit" | "valuePerUnit"> & Partial<InventoryItem>) {
+  if (item.linkedBagId) return "linked-v1||" + item.linkedBagId;
   const legacyKey = [stackComparableText(item.name), stackComparableNumber(item.weightPerUnit), stackComparableNumber(item.volumePerUnit), stackComparableNumber(item.valuePerUnit)].join("||");
   if (!itemResources(item).length) return legacyKey;
   return legacyKey + "||resources-v1||" + resourceSignature(itemResources(item)) + "||" + JSON.stringify([item.description || "", item.notes || "", item.category || "gear", item.imageUrl || "", item.imageZoom ?? 1, item.imagePositionX ?? 50, item.imagePositionY ?? 50]);
@@ -1118,7 +1131,7 @@ function bagLoadStatus(bag: Bag | undefined | null, weight: number) {
   const kind = getBagKind(bag);
   const max = bag.maxWeight;
 
-  if (max === null || max === undefined || max <= 0) {
+  if (max === null || max === undefined || (kind !== "container" && max <= 0)) {
     return kind === "container"
       ? { label: "Kein Gewichtslimit", detail: "Behälter ohne Gewichtslimit", tone: "neutral" as LoadTone }
       : { label: "Kein Schwellenwert", detail: "Keine Encumbrance-Schwelle gesetzt", tone: "neutral" as LoadTone };
@@ -1126,6 +1139,7 @@ function bagLoadStatus(bag: Bag | undefined | null, weight: number) {
 
   if (kind === "container") {
     if (weight > max) return { label: "Überfüllt", detail: `Über harter Grenze von ${formatNumber(max)} lb`, tone: "red" as LoadTone };
+    if (weight >= max - 0.00001) return { label: "Voll", detail: "Kein zusätzliches Gewicht möglich", tone: "orange" as LoadTone };
     return { label: "Kapazität frei", detail: `Harte Grenze: ${formatNumber(max)} lb`, tone: "green" as LoadTone };
   }
 
@@ -1145,7 +1159,7 @@ function loadToneClass(tone: LoadTone) {
   }
 }
 
-function itemSortValue(item: InventoryItem, key: ItemSortKey): string | number {
+function itemSortValue(item: InventoryItem, key: ItemSortKey, parent?: Bag): string | number {
   switch (key) {
     case "custom":
       return getItemOrderIndex(item);
@@ -1156,7 +1170,7 @@ function itemSortValue(item: InventoryItem, key: ItemSortKey): string | number {
     case "weightUnit":
       return item.weightPerUnit ?? 0;
     case "weightStack":
-      return totalWeight(item);
+      return cargoWeight(item, parent);
     case "volumeUnit":
       return item.volumePerUnit ?? 0;
     case "volumeStack":
@@ -1172,12 +1186,12 @@ function itemSortValue(item: InventoryItem, key: ItemSortKey): string | number {
   }
 }
 
-function compareItems(a: InventoryItem, b: InventoryItem, sortKey: ItemSortKey, direction: SortDirection) {
+function compareItems(a: InventoryItem, b: InventoryItem, sortKey: ItemSortKey, direction: SortDirection, parent?: Bag) {
   const categoryDelta = itemCategoryOrder(a.category) - itemCategoryOrder(b.category);
   if (categoryDelta !== 0) return categoryDelta;
 
-  const left = itemSortValue(a, sortKey);
-  const right = itemSortValue(b, sortKey);
+  const left = itemSortValue(a, sortKey, parent);
+  const right = itemSortValue(b, sortKey, parent);
   let result = 0;
 
   if (typeof left === "string" || typeof right === "string") {
@@ -1472,6 +1486,7 @@ export default function App() {
   const [operationNotice, setOperationNotice] = useState("");
   const [collapsedBagIds, setCollapsedBagIds] = useState<string[]>([]);
   const [newResources, setNewResources] = useState<ItemResource[]>([]);
+  const [newLink, setNewLink] = useState<{scope: string; id: string} | null>(null);
   const [newCatalogId, setNewCatalogId] = useState<string | undefined>();
   const [userUid, setUserUid] = useState<string | null>(null);
   const [authUser, setAuthUser] = useState<User | null>(null);
@@ -1498,6 +1513,8 @@ export default function App() {
   const [backupPanelOpen, setBackupPanelOpen] = useState(false);
   const [backupFileHandle, setBackupFileHandle] = useState<any | null>(null);
   const [backupMirrorEnabled, setBackupMirrorEnabled] = useState(false);
+  const mirrorSnapshot = useRef<CampaignBackup | null>(null);
+  const latestMirrorSignature = useRef("");
   const [backupBusy, setBackupBusy] = useState(false);
   const [backupMessage, setBackupMessage] = useState<string | null>(null);
   const [backupLastSavedAt, setBackupLastSavedAt] = useState<number | null>(null);
@@ -1948,9 +1965,10 @@ export default function App() {
   }
 
   useEffect(() => {
+    mirrorSnapshot.current = null;
+    setBackupFileHandle(null);
+    setBackupMirrorEnabled(false);
     if (!campaign?.id || !isDm) {
-      setBackupFileHandle(null);
-      setBackupMirrorEnabled(false);
       setBackupLastSavedAt(null);
       setRestoreCandidate(null);
       setRestoreConfirmCampaignName("");
@@ -1985,6 +2003,7 @@ export default function App() {
   }, [campaign, members, bags, items, auditLog, bagOrderIds, isDm, backupMirrorEnabled, backupFileHandle]);
 
   useEffect(() => {
+    latestMirrorSignature.current = backupAutoSignature;
     if (!backupAutoSignature || !backupMirrorEnabled || !backupFileHandle || !campaign || !isDm) return;
     const timeout = window.setTimeout(() => {
       writeMirrorBackup("mirror_auto").catch(() => undefined);
@@ -2037,6 +2056,22 @@ export default function App() {
     };
   }
 
+  // In Schonmodus the UI holds one bag's items. Take a complete baseline
+  // once, then refresh only changed bags for an explicitly enabled mirror.
+  async function completeBackup(reason: CampaignBackup["reason"]) {
+    if (!firebaseDb || !campaign || campaign.id !== activeCampaignId || !isDm) throw new Error("Keine aktive DM-Kampagne.");
+    const db = firebaseDb, id = campaign.id;
+    const result = buildCampaignBackup(reason);
+    const cached = reason === "mirror_auto" && mirrorSnapshot.current?.campaign?.id === id ? mirrorSnapshot.current : null;
+    await readInventoryBackup(db,id,result,cached);
+    if (result.bags.some(hasLinks) || result.items.some(i=>i.linkedBagId)) {
+      result.schema = "dnd_inventory_manager_backup_v3";
+      result.app.backupVersion = 3;
+    }
+    validateCampaignBackupPayload(result);
+    return result;
+  }
+
   function backupFilename() {
     const stamp = new Date().toISOString().replace(/[:.]/g, "-");
     return `dnd-inventory-backup-${safeFileName(campaign?.name ?? "kampagne")}-${stamp}.json`;
@@ -2047,22 +2082,28 @@ export default function App() {
       setBackupMessage("Nur der DM kann ein vollständiges Kampagnenbackup exportieren.");
       return;
     }
-    const backup = buildCampaignBackup("manual_export");
-    downloadJsonFile(backupFilename(), backup);
-    setBackupLastSavedAt(Date.now());
-    setBackupMessage("Backup-Datei wurde heruntergeladen.");
-    logAction("campaign_backup_exported", `${member?.displayName ?? "DM"} hat ein Kampagnenbackup exportiert.`, campaign.id);
+    setBackupBusy(true);
+    try {
+      const backup = await completeBackup("manual_export");
+      downloadJsonFile(backupFilename(), backup);
+      setBackupLastSavedAt(Date.now());
+      setBackupMessage("Backup-Datei wurde heruntergeladen.");
+      logAction("campaign_backup_exported", `${member?.displayName ?? "DM"} hat ein Kampagnenbackup exportiert.`, campaign.id);
+    } catch (error) { setBackupMessage((error as Error).message); } finally { setBackupBusy(false); }
   }
 
   async function writeMirrorBackup(reason: CampaignBackup["reason"] = "mirror_auto") {
     if (!campaign || !isDm || !backupFileHandle) return;
     setBackupBusy(true);
     try {
-      const backup = buildCampaignBackup(reason);
+      const backup = await completeBackup(reason);
+      if (latestMirrorSignature.current !== backupAutoSignature) return;
       await writeTextToFileHandle(backupFileHandle, JSON.stringify(backup, null, 2));
+      mirrorSnapshot.current = backup;
       setBackupLastSavedAt(Date.now());
       setBackupMessage(reason === "mirror_auto" ? "Mirror-Backup automatisch aktualisiert." : "Mirror-Backup wurde geschrieben.");
     } catch (error) {
+      if (latestMirrorSignature.current !== backupAutoSignature) return;
       setBackupMirrorEnabled(false);
       setBackupMessage(error instanceof Error ? error.message : "Mirror-Backup konnte nicht geschrieben werden.");
     } finally {
@@ -2085,11 +2126,13 @@ export default function App() {
         suggestedName: `dnd-inventory-mirror-${safeFileName(campaign.name)}.json`,
         types: [{ description: "DND Inventory Backup JSON", accept: { "application/json": [".json"] } }],
       });
+      const backup = await completeBackup("mirror_manual");
+      await writeTextToFileHandle(handle, JSON.stringify(backup, null, 2));
+      mirrorSnapshot.current = backup;
       await storeBackupHandle(campaign.id, handle);
       setBackupFileHandle(handle);
       setBackupMirrorEnabled(true);
       setBackupMessage("Mirror-Datei verbunden. Die App aktualisiert sie automatisch nach Kampagnenänderungen.");
-      await writeTextToFileHandle(handle, JSON.stringify(buildCampaignBackup("mirror_manual"), null, 2));
       setBackupLastSavedAt(Date.now());
       logAction("campaign_backup_mirror_connected", `${member?.displayName ?? "DM"} hat ein lokales Mirror-Backup verbunden.`, campaign.id);
     } catch (error) {
@@ -2105,6 +2148,7 @@ export default function App() {
       await removeStoredBackupHandle(campaign.id).catch(() => undefined);
       setBackupFileHandle(null);
       setBackupMirrorEnabled(false);
+      mirrorSnapshot.current = null;
       setBackupMessage("Mirror-Backup wurde getrennt. Manuelle Exporte bleiben weiter möglich.");
       logAction("campaign_backup_mirror_disconnected", `${member?.displayName ?? "DM"} hat das lokale Mirror-Backup getrennt.`, campaign.id);
     } catch (error) {
@@ -2127,6 +2171,7 @@ export default function App() {
       const parsed = JSON.parse(text);
       const backup = validateCampaignBackupPayload(parsed);
       const warnings: string[] = [];
+      if (backup.schema !== "dnd_inventory_manager_backup_v3" && backup.bags.some(b => typeof b.itemCount === "number" && b.itemCount !== backup.items.filter(i => i.bagId === b.id).reduce((n,i) => n+i.quantity,0))) warnings.push("Die gespeicherten Mengen passen nicht zum Inhalt. In älteren Backups können Gegenstände geschlossener Inventare fehlen. Bitte vor dem Import prüfen.");
       if (backup.campaign?.id && backup.campaign.id !== campaign.id) {
         warnings.push("Das Backup stammt von einer anderen Kampagnen-ID. Es wird trotzdem in die aktuell geöffnete Kampagne importiert; aktueller Join-Code und aktueller DM bleiben erhalten.");
       }
@@ -2183,6 +2228,7 @@ export default function App() {
   function normalizeLiveItem(raw: Partial<InventoryItem> | undefined, fallbackId: string, timestamp = Date.now()): InventoryItem {
     const source = raw ?? {};
     return {
+      ...(source.linkedBagId ? { linkedBagId: source.linkedBagId } : {}),
       ...(Array.isArray(source.resources) ? { resources: source.resources } : {}),
       ...(source.resourceVersion === 1 ? { resourceVersion: 1, resourceRevision: source.resourceRevision ?? 0 } : {}),
       ...(typeof source.catalogId === "string" ? { catalogId: source.catalogId } : {}),
@@ -2314,6 +2360,8 @@ export default function App() {
         };
       });
 
+      restoredBags = rebuildLinks(restoredBags, restoredItems);
+      for (const item of restoredItems) if (item.linkedBagId) item.stackKey = itemStackKey(item);
       const memberMap = new Map<string, CampaignMember>();
       for (const rawMember of backup.members) {
         const normalized = normalizeImportedMember(rawMember, timestamp);
@@ -2370,6 +2418,8 @@ export default function App() {
           deleteOps.push((batch) => batch.delete(doc(db, "users", entry.id, "campaigns", activeCampaignId)));
         }
       });
+      setBackupMirrorEnabled(false);
+      mirrorSnapshot.current = null;
       await commitOps(deleteOps);
 
       const writeOps: ((batch: ReturnType<typeof writeBatch>) => void)[] = [];
@@ -2425,7 +2475,7 @@ export default function App() {
       setRestoreConfirmCampaignName("");
       setRestoreConfirmWord("");
       setBackupLastSavedAt(timestamp);
-      setBackupMessage("Backup wurde wiederhergestellt. Aktueller Join-Code und aktueller DM wurden aus Sicherheitsgründen beibehalten.");
+      setBackupMessage("Backup wiederhergestellt. Join-Code und DM bleiben erhalten. Ein eventuell genutztes Mirror-Backup bitte erneut verbinden.");
     } catch (error) {
       setBackupMessage(error instanceof Error ? error.message : "Backup konnte nicht importiert werden.");
     } finally {
@@ -2532,7 +2582,7 @@ export default function App() {
   function getKnownBagTotals(bag: Bag) {
     const bagItems = items.filter((entry) => entry.bagId === bag.id);
     return {
-      weight: bagItems.reduce((sum, entry) => sum + totalWeight(entry), 0) + currencyWeight(bagCurrency(bag)),
+      weight: bagItems.reduce((sum, entry) => sum + cargoWeight(entry, bag), 0) + currencyWeight(bagCurrency(bag)),
       volume: bagItems.reduce((sum, entry) => sum + totalVolume(entry), 0),
       value: bagItems.reduce((sum, entry) => sum + totalValue(entry), 0),
       count: bagItems.reduce((sum, entry) => sum + entry.quantity, 0),
@@ -2543,7 +2593,7 @@ export default function App() {
     if (!bag) return { weight: 0, volume: 0, value: 0, count: 0 };
     // Seit dem Firestore-Schonmodus sind nur die Items der aktiv geöffneten Tasche live geladen.
     // Für alle anderen Taschen müssen die gespeicherten Summary-Felder verwendet werden.
-    if (canOpenBag(bag) && bag.id === selectedOpenableBagId && activeItemsLoadedBagId === bag.id) return getKnownBagTotals(bag);
+    if ((!firebaseConfigured || !hasLinks(bag)) && canOpenBag(bag) && bag.id === selectedOpenableBagId && activeItemsLoadedBagId === bag.id) return getKnownBagTotals(bag);
     return {
       weight: bag.currentWeight ?? 0,
       volume: bag.currentVolume ?? 0,
@@ -2678,6 +2728,11 @@ export default function App() {
   const depositTargetBags = useMemo(() => visibleBags.filter(canDepositBag), [visibleBags, isDm, activeUid]);
   const openableBagIds = useMemo(() => visibleBags.filter(canOpenBag).map((bag) => bag.id), [visibleBags, isDm, activeUid]);
   const selectedBag = visibleBags.find((bag) => bag.id === selectedBagId) ?? visibleBags[0];
+  const linkScope = JSON.stringify([inventoryScope, selectedBag?.id]);
+  const newLinkedBagId = newLink?.scope === linkScope ? newLink.id : "";
+  useEffect(() => { setNewLink(null); }, [linkScope]);
+  const parentLimit = selectedBag?.parentLink ? limitingParent(selectedBag,bags) : null;
+  const selectedParent = bags.find(b => b.id === selectedBag?.parentLink?.bagId);
   const selectedItemUndo = selectedBag ? itemUndoHistory[itemUndoKey(selectedBag.id)]?.slice(-1)[0] : undefined;
   const selectedOpenableBagId = selectedBag && canOpenBag(selectedBag) ? selectedBag.id : "";
 
@@ -2839,8 +2894,8 @@ export default function App() {
         )
       : base;
 
-    return [...filtered].sort((a, b) => compareItems(a, b, itemSortKey, itemSortDirection));
-  }, [itemsByBag, selectedBag?.id, selectedBag?.access, search, isDm, activeUid, itemSortKey, itemSortDirection]);
+    return [...filtered].sort((a, b) => compareItems(a, b, itemSortKey, itemSortDirection, selectedBag));
+  }, [itemsByBag, selectedBag, search, isDm, activeUid, itemSortKey, itemSortDirection]);
 
   const groupedSelectedItems = useMemo(() => groupedItemsForDisplay(selectedItems), [selectedItems]);
 
@@ -2874,7 +2929,7 @@ export default function App() {
   const bagTotals = useMemo(() => {
     const totals = new Map<string, { weight: number; volume: number; value: number; count: number }>();
     for (const bag of bags) {
-      if (bag.id === selectedOpenableBagId) {
+      if (bag.id === selectedOpenableBagId && activeItemsLoadedBagId === bag.id && !hasLinks(bag)) {
         const bagItems = itemsByBag.get(bag.id) ?? [];
         totals.set(bag.id, {
           weight: bagItems.reduce((sum, item) => sum + totalWeight(item), 0) + currencyWeight(bagCurrency(bag)),
@@ -2892,9 +2947,9 @@ export default function App() {
   useEffect(() => {
     if (!firebaseConfigured || !firebaseDb || !activeCampaignId || !isDm || !campaignAccessReady) return;
     const bag = bags.find(b => b.id === selectedOpenableBagId);
-    if (!bag || activeItemsLoadedBagId !== bag.id) return;
+    if (!bag || hasLinks(bag) || activeItemsLoadedBagId !== bag.id) return;
     const totals = bagTotals.get(bag.id);
-    if (!totals || (Math.abs((bag.currentWeight ?? 0)-totals.weight)<0.0001 && Math.abs((bag.currentVolume ?? 0)-totals.volume)<0.0001 && Math.abs((bag.currentValue ?? 0)-totals.value)<0.0001 && bag.itemCount===totals.count)) return;
+    if (!totals || (typeof bag.currentWeight === "number" && Math.abs((bag.currentWeight ?? 0)-totals.weight)<0.0001 && Math.abs((bag.currentVolume ?? 0)-totals.volume)<0.0001 && Math.abs((bag.currentValue ?? 0)-totals.value)<0.0001 && bag.itemCount===totals.count)) return;
     const db = firebaseDb, campaignId = activeCampaignId;
     let cancelled = false;
     // Never write totals from independently delivered UI snapshots. Read a
@@ -2902,12 +2957,12 @@ export default function App() {
     const timer = setTimeout(() => { void (async () => {
       const ref = doc(db, "campaigns", campaignId, "bags", bag.id);
       const baseline = await getDocFromServer(ref);
-      if (!baseline.exists() || cancelled) return;
+      if (!baseline.exists() || hasLinks(baseline.data() as Bag) || cancelled) return;
       const rows = await getDocsFromServer(query(collection(db, "campaigns", campaignId, "items"), where("bagId", "==", bag.id)));
       if (cancelled) return;
       await runTransaction(db, async tx => {
         const latest = await tx.get(ref);
-        if (!latest.exists() || cancelled || JSON.stringify(latest.data()) !== JSON.stringify(baseline.data())) return;
+        if (!latest.exists() || hasLinks(latest.data() as Bag) || cancelled || JSON.stringify(latest.data()) !== JSON.stringify(baseline.data())) return;
         const values: InventoryItem[] = [];
         for (const row of rows.docs) {
           const fresh = await tx.get(row.ref);
@@ -3313,15 +3368,21 @@ export default function App() {
     const bagPatches: RepairPreview["bagPatches"] = [];
     const itemPatches: RepairPreview["itemPatches"] = [];
     const normalizedBagsForIndex: Bag[] = [];
+    const rebuilt = rebuildLinks(latestBags.map(b=>({...b,currentWeight:Number(totalsByBag.get(b.id)!.weight.toFixed(4))})),latestItems);
 
     for (const bag of latestBags) {
       const totals = totalsByBag.get(bag.id) ?? { weight: 0, volume: 0, value: 0, count: 0 };
+      const calculated = rebuilt.find(b=>b.id===bag.id)!;
       const normalizedAccess = sanitizeAccessUserLists(getBagAccess(bag), validPlayerIds);
       const intended = cleanFirestorePayload({
         kind: getBagKind(bag),
         access: normalizedAccess,
         targetAccessKeys: targetAccessKeysForAccess(normalizedAccess),
-        currentWeight: Math.max(0, Number(totals.weight.toFixed(4))),
+        currentWeight: Math.max(0, calculated.currentWeight!),
+        ...(hasLinks(calculated) || hasLinks(bag) ? {
+          parentLink:calculated.parentLink ?? null, linkedWeights:calculated.linkedWeights ?? {},
+          linkedDepths:calculated.linkedDepths ?? {}, linkedTotal:calculated.linkedTotal ?? 0,
+        } : {}),
         currentVolume: Math.max(0, Number(totals.volume.toFixed(4))),
         currentValue: Math.max(0, Number(totals.value.toFixed(4))),
         itemCount: Math.max(0, Math.round(totals.count)),
@@ -3364,6 +3425,7 @@ export default function App() {
     }
 
     return {
+      baseline: latestBags,
       checkedBags: latestBags.length,
       checkedItems: latestItems.length,
       checkedMembers: memberSnapshot.docs.length,
@@ -3406,31 +3468,47 @@ export default function App() {
       setSyncStatus("connecting");
       setSyncError("Kampagnendaten werden repariert...");
       const nowTs = Date.now();
-      const commits: Promise<void>[] = [];
-      let batch = writeBatch(firebaseDb);
-      let ops = 0;
-
-      const commitIfNeeded = () => {
-        if (!ops) return;
-        batch.update(doc(firebaseDb, "campaigns", activeCampaignId), {maintenanceRevision: increment(1)});
-        commits.push(batch.commit());
-        batch = writeBatch(firebaseDb);
-        ops = 0;
-      };
-
-      for (const entry of repairPreview.bagPatches) {
-        batch.update(doc(firebaseDb, "campaigns", activeCampaignId, "bags", entry.id), cleanFirestorePayload({ ...entry.patch, updatedAt: nowTs } as any));
-        ops += 1;
-        if (ops >= 450) commitIfNeeded();
+      const db = firebaseDb;
+      if (repairPreview.bagPatches.length + repairPreview.itemPatches.length > 450 && repairPreview.baseline.some(hasLinks)) {
+        throw new Error("Zu viele Änderungen für eine sichere gemeinsame Reparatur der verknüpften Inventare.");
       }
-      for (const entry of repairPreview.itemPatches) {
-        batch.update(doc(firebaseDb, "campaigns", activeCampaignId, "items", entry.id), cleanFirestorePayload({ ...entry.patch, updatedAt: nowTs, updatedBy: activeUid } as any));
-        ops += 1;
-        if (ops >= 450) commitIfNeeded();
+      if (repairPreview.bagPatches.length + repairPreview.itemPatches.length <= 450) {
+        await runTransaction(db,async tx=>{
+          for (const bag of repairPreview.baseline) {
+            const snap = await tx.get(doc(db, "campaigns",activeCampaignId,"bags",bag.id));
+            if (!sameStoredValue(snap.data(),bag)) throw new Error("Die Inventare wurden geändert. Bitte die Reparaturvorschau neu öffnen.");
+          }
+          for (const entry of repairPreview.bagPatches) tx.update(doc(db,"campaigns",activeCampaignId,"bags",entry.id),cleanFirestorePayload({...entry.patch,updatedAt:nowTs} as any));
+          for (const entry of repairPreview.itemPatches) tx.update(doc(db,"campaigns",activeCampaignId,"items",entry.id),cleanFirestorePayload({...entry.patch,updatedAt:nowTs,updatedBy:activeUid} as any));
+          tx.update(doc(db,"campaigns",activeCampaignId),{maintenanceRevision:increment(1)});
+        });
+      } else {
+        const commits: Promise<void>[] = [];
+        let batch = writeBatch(firebaseDb);
+        let ops = 0;
+
+        const commitIfNeeded = () => {
+          if (!ops) return;
+          batch.update(doc(firebaseDb, "campaigns", activeCampaignId), {maintenanceRevision: increment(1)});
+          commits.push(batch.commit());
+          batch = writeBatch(firebaseDb);
+          ops = 0;
+        };
+
+        for (const entry of repairPreview.bagPatches) {
+          batch.update(doc(firebaseDb, "campaigns", activeCampaignId, "bags", entry.id), cleanFirestorePayload({ ...entry.patch, updatedAt: nowTs } as any));
+          ops += 1;
+          if (ops >= 450) commitIfNeeded();
+        }
+        for (const entry of repairPreview.itemPatches) {
+          batch.update(doc(firebaseDb, "campaigns", activeCampaignId, "items", entry.id), cleanFirestorePayload({ ...entry.patch, updatedAt: nowTs, updatedBy: activeUid } as any));
+          ops += 1;
+          if (ops >= 450) commitIfNeeded();
+        }
+        // Kein Rechte-Index mehr: Einzelsichtbarkeit wurde entfernt.
+        commitIfNeeded();
+        await Promise.all(commits);
       }
-      // Kein Rechte-Index mehr: Einzelsichtbarkeit wurde entfernt.
-      commitIfNeeded();
-      await Promise.all(commits);
 
       logAction(
         "campaign_repaired",
@@ -3454,7 +3532,7 @@ export default function App() {
 
   async function addBag() {
     const cleanName = newBagName.trim();
-    if (!cleanName || !activeCampaignId || !userUid) return;
+    if (!cleanName || (firebaseConfigured && (!activeCampaignId || !userUid))) return;
     const nextIndex = bags.length ? Math.max(...bags.map((bag) => bag.sortIndex)) + 1 : 0;
     const createdAt = Date.now();
     const newBag: Bag = {
@@ -3487,7 +3565,8 @@ export default function App() {
       // Nicht optimistisch lokal hinzufügen: Bei Spielern kann sonst ein kurzer lokaler Bag-State entstehen,
       // bevor Firestore die neue Tasche bestätigt hat. Dadurch können Item-Listener mit neuen Bag-IDs
       // starten, für die die Security Rules noch keinen bestätigten Serverzustand sehen.
-      await writeBag(newBag);
+      if (firebaseConfigured) await writeBag(newBag);
+      else setBags(prev => [...prev, newBag]);
       logAction("bag_created", `${member?.displayName ?? "Jemand"} hat die Tasche „${newBag.name}“ erstellt.`, newBag.id);
       setSelectedBagId(newBag.id);
       setNewBagName("");
@@ -3518,6 +3597,11 @@ export default function App() {
       delete safePatch.sortIndex;
     }
 
+    if (!bag) return;
+    try {
+      checkCapacity(bag, { ...bag, ...safePatch });
+      if (hasLinks(bag) && safePatch.access && safePatch.access.targetMode !== getBagAccess(bag).targetMode) throw new Error("Bitte vor dem Ändern der Sichtbarkeit die Inventarverknüpfungen lösen.");
+    } catch (error) { setSyncError((error as Error).message); return; }
     if (!firebaseConfigured) {
       setBags((prev) => prev.map((entry) => (entry.id === id ? { ...entry, ...safePatch } : entry)));
       return;
@@ -3654,6 +3738,7 @@ export default function App() {
         }
         const bag = bags.find((entry) => entry.id === deleteTarget.id);
         if (!bag) return;
+        if (hasLinks(bag)) throw new Error("Bitte vor dem Löschen alle Verknüpfungen zu diesem Inventar und seinen enthaltenen Inventaren lösen.");
         let deletedItems = items.filter((item) => item.bagId === deleteTarget.id);
 
         if (!firebaseConfigured) {
@@ -3669,7 +3754,7 @@ export default function App() {
           if (deletedItems.length > 450) throw new Error("Das Inventar enthält mehr als 450 Stapel. Bitte zunächst Gegenstände verschieben oder entfernen.");
           await runTransaction(firebaseDb, async tx => {
             const current = await tx.get(bagRef);
-            if (!current.exists() || JSON.stringify(current.data()) !== JSON.stringify(baseline.data())) throw new Error("Das Inventar wurde inzwischen geändert. Bitte vor dem Löschen erneut prüfen.");
+            if (!current.exists() || hasLinks(current.data() as Bag) || JSON.stringify(current.data()) !== JSON.stringify(baseline.data())) throw new Error("Das Inventar wurde inzwischen geändert. Bitte vor dem Löschen erneut prüfen.");
             for (const row of serverItems.docs) {
               const fresh = await tx.get(row.ref);
               if (JSON.stringify(fresh.data()) !== JSON.stringify(row.data())) throw new Error("Ein Gegenstand wurde inzwischen geändert. Bitte vor dem Löschen erneut prüfen.");
@@ -3688,6 +3773,7 @@ export default function App() {
         const ok=await executeInventoryOperation(async read=>{
           const item=requireItem(await read.item(expected.id),expected);const bag=await read.bag(item.bagId);requireWrite(bag);
           if(item.updatedAt!==undefined && item.updatedAt!==expected.updatedAt)throw new Error("Der Gegenstand wurde inzwischen geändert. Bitte erneut prüfen.");
+          if (item.linkedBagId) throw new Error("Bitte vor dem Löschen die Inventarverknüpfung lösen.");
           return {items:new Map([[item.id,null]]),bags:new Map([[bag.id,totalsDelta(bag,{weight:-totalWeight(item),volume:-totalVolume(item),value:-totalValue(item),count:-item.quantity})]]),audit:makeAuditLogEntry("item_deleted",`${item.quantity}x „${item.name}“ gelöscht.`,item.id)};
         });
         if(!ok)return;
@@ -3725,19 +3811,24 @@ export default function App() {
     operationLock.current = true;
     setOperationBusy(true);
     setOperationNotice("");
+    setPersistentError(null);
     try {
       let plan: InventoryPlan;
       if (firebaseConfigured) {
         if (!firebaseDb || !activeCampaignId) throw new Error("Keine aktive Kampagne.");
         plan = await commitInventoryOperation(firebaseDb, activeCampaignId, activeUid, build);
       } else {
-        const oldBags = new Map(bags.map(b => [b.id, b]));
+        const oldBags = new Map(bags.map(b => {
+          const t = getKnownBagTotals(b);
+          return [b.id, { ...b, currentWeight: Number(t.weight.toFixed(4)), currentVolume: t.volume, currentValue: t.value, itemCount: t.count }];
+        }));
         const oldItems = new Map<string, InventoryItem | null>(items.map(i => [i.id, i]));
-        plan = finalizePlan(await build({
+        const read: InventoryReader = {
           campaign: async () => campaign,
           bag: async id => { const bag = oldBags.get(id); if (!bag) throw new Error("Inventar fehlt."); return structuredClone(bag); },
           item: async id => structuredClone(oldItems.get(id) ?? null),
-        }), oldBags, oldItems, activeUid, Date.now());
+        };
+        plan = finalizePlan(await resolveLinks(await build(read), read, oldItems), oldBags, oldItems, activeUid, Date.now());
         setBags(prev => prev.map(b => ({ ...b, ...(plan.bags.get(b.id) ?? {}) })));
         if (plan.items) setItems(prev => [...prev.filter(i => !plan.items!.has(i.id)), ...Array.from(plan.items!.values()).filter((i): i is InventoryItem => i !== null)]);
       }
@@ -3746,7 +3837,7 @@ export default function App() {
       setRawSyncError(null);
       return plan;
     } catch (error) {
-      setSyncStatus("error");
+      setSyncStatus(error && typeof error === "object" && "code" in error ? "error" : firebaseConfigured ? "online" : "local");
       setSyncError(error instanceof Error ? error.message : "Die Änderung ist fehlgeschlagen. Es wurde nichts übernommen.");
       return null;
     } finally { operationLock.current = false; setOperationBusy(false); }
@@ -3759,7 +3850,6 @@ export default function App() {
     const base = snapshotTotals(bag);
     if (getBagKind(bag) === "container" && (((delta.weight ?? 0)>0 && typeof bag.currentWeight !== "number") || ((delta.volume ?? 0)>0 && typeof bag.currentVolume !== "number"))) throw new Error("Diesem Behälter fehlen Kapazitätsdaten. Bitte den DM das Inventar öffnen oder die Datenreparatur ausführen lassen.");
     const totals = { weight: base.weight + (delta.weight ?? 0), volume: base.volume + (delta.volume ?? 0), value: base.value + (delta.value ?? 0), count: base.count + (delta.count ?? 0) };
-    if (getBagKind(bag) === "container" && ((bag.maxWeight !== null && totals.weight > bag.maxWeight + 0.00001 && (delta.weight ?? 0) > 0) || (bag.maxVolume !== null && totals.volume > bag.maxVolume + 0.00001 && (delta.volume ?? 0) > 0))) throw new Error("Der Zielbehälter hat nicht genügend Kapazität.");
     return capacityPatchFromTotals(totals);
   }
   function requireItem(item: InventoryItem | null, expected: InventoryItem): InventoryItem {
@@ -3771,6 +3861,7 @@ export default function App() {
   function resetItemForm() {
     setNewItem({ name: "", quantity: "1", weightPerUnit: "", volumePerUnit: "", valuePerUnit: "", description: "", category: "gear" });
     setNewResources([]);
+    setNewLink(null);
     setNewCatalogId(undefined);
     setItemFormError(null);
   }
@@ -3783,6 +3874,7 @@ export default function App() {
     const now = Date.now();
     const base: InventoryItem = {
       id: "", bagId: selectedBag.id, name: newItem.name.trim(),
+      ...(newLinkedBagId ? { linkedBagId: newLinkedBagId } : {}),
       quantity: itemFormMode === "buy" ? Number(newItem.quantity) : normalizeItemQuantity(newItem.quantity, 1),
       weightPerUnit: numberOrNull(newItem.weightPerUnit), volumePerUnit: numberOrNull(newItem.volumePerUnit), valuePerUnit: numberOrNull(newItem.valuePerUnit),
       description: newItem.description.trim(), notes: "", category: newItem.category, orderIndex: nextItemOrderIndex(selectedBag.id, newItem.category),
@@ -3790,6 +3882,7 @@ export default function App() {
       createdBy: activeUid, updatedBy: activeUid, createdAt: now, updatedAt: now,
       ...(newResources.length ? { resources: structuredClone(newResources) } : {}), ...(newCatalogId ? {catalogId: newCatalogId} : {}),
     };
+    if (base.linkedBagId && base.quantity !== 1) { setItemFormError("Bitte ein einzelnes Exemplar hinzufügen oder einen vorhandenen Stapel über Bearbeiten verknüpfen."); return; }
     if (itemFormMode === "buy") {
       try {
         if (!canOpenBag(selectedBag)) throw new Error("Du brauchst Zugriff auf die Münzen dieses Inventars.");
@@ -3820,13 +3913,14 @@ export default function App() {
   }
 
   async function commitItemAddition(draft: InventoryItem, payment?: { quote: PurchaseTarget; option: PaymentOption }) {
-    const candidate = findStackMatch(items, draft.bagId, draft);
-    const base = { ...draft, id: candidate?.id ?? stackDocumentId(draft.bagId, draft), stackKey: itemStackKey(draft) };
+    const candidate = draft.linkedBagId ? undefined : findStackMatch(items, draft.bagId, draft);
+    const base = { ...draft, id: draft.linkedBagId ? uid("linked") : candidate?.id ?? stackDocumentId(draft.bagId, draft), stackKey: itemStackKey(draft) };
     let previous: InventoryItem | null = null;
     let currency: ItemUndo["currency"];
     const plan = await executeInventoryOperation(async (read) => {
       const bag = await read.bag(base.bagId);
       requireWrite(bag);
+      if (base.linkedBagId) requireWrite(await read.bag(base.linkedBagId));
       let walletWeightDelta = 0;
       if (payment) {
         if (!canOpenBag(bag)) throw new Error("Du brauchst Zugriff auf die Münzen dieses Inventars.");
@@ -3837,7 +3931,7 @@ export default function App() {
       }
 
       previous = await read.item(base.id);
-      if (previous && (previous.bagId !== bag.id || !isSameStackItem(previous, base))) {
+      if (previous && (base.linkedBagId || previous.bagId !== bag.id || !isSameStackItem(previous, base))) {
         throw new Error("Der Zielstapel hat sich geändert. Bitte erneut versuchen.");
       }
       const next = previous ? { ...previous, quantity: previous.quantity + base.quantity } : base;
@@ -3846,7 +3940,7 @@ export default function App() {
         weight: totalWeight(base) + walletWeightDelta, volume: totalVolume(base), value: totalValue(base), count: base.quantity,
       });
       if (currency) bagPatch.currency = { ...bag.currency, ...currency.after };
-      const message = `${base.quantity}x „${base.name}“ in „${bag.name}“`;
+      const message = `${base.quantity}x „${base.name}“ in „${bag.name}“` + (base.linkedBagId ? " (mit Inventarverknüpfung)" : "");
       const audit = payment && currency
         ? makeAuditLogEntry("item_purchased", `${message} gekauft. Preis ${formatNumber(payment.quote.price / 100)} GP. Bezahlt ${currencyText(payment.option.paid)}. Rückgeld ${currencyText(payment.option.change)}. ${currencyAuditBeforeAfter(currency.before, currency.after)}`, base.id)
         : makeAuditLogEntry("item_created", `${message} hinzugefügt.`, base.id);
@@ -3888,6 +3982,7 @@ export default function App() {
       if (!current || !sameStoredValue(current, entry.after)) {
         throw new Error("Der Gegenstand wurde seitdem geändert. Rückgängig wurde abgebrochen.");
       }
+      if (current.linkedBagId) requireWrite(await read.bag(current.linkedBagId));
       if (entry.currency) {
         if (!canOpenBag(bag)) throw new Error("Du brauchst Zugriff auf die Münzen dieses Inventars.");
         if (!sameCurrency(readPurchaseWallet(bag.currency), entry.currency.after)) {
@@ -3921,6 +4016,7 @@ export default function App() {
 
   async function updateItem(id: string, patch: Partial<InventoryItem>, baseline?: InventoryItem, undoQuantity = false): Promise<boolean> {
     const expected = baseline ?? items.find(i => i.id === id); if (!expected) return false;
+    const splitId = uid("linked");
     let previous: InventoryItem | null = null;
     const plan = await executeInventoryOperation(async read => {
       const current = requireItem(await read.item(id), expected);
@@ -3935,6 +4031,43 @@ export default function App() {
       const next: InventoryItem = { ...current, ...patch };
       if (next.resources) { const error = resourceError(next.resources); if (error) throw new Error(error); }
       next.stackKey = itemStackKey(next);
+      if (next.linkedBagId !== current.linkedBagId) {
+        if (current.linkedBagId) requireWrite(await read.bag(current.linkedBagId));
+        if (next.linkedBagId) requireWrite(await read.bag(next.linkedBagId));
+        if (current.quantity < 1 || current.quantity !== next.quantity || target.id !== bag.id)
+          throw new Error("Bitte die Menge vor dem Verknüpfen separat speichern.");
+        const writes = new Map<string,InventoryItem|null>();
+        let single = next;
+        const split = !!next.linkedBagId && current.quantity > 1;
+        if (next.linkedBagId && (split || current.id.startsWith("stack_"))) {
+          if (await read.item(splitId)) throw new Error("Bitte den Vorgang erneut starten.");
+          if (split) {
+            const result = splitForLink(current, next, splitId);
+            single = result.single;
+            writes.set(id, result.rest);
+          } else {
+            single = { ...next, id: splitId };
+            writes.set(id, null);
+          }
+        }
+        writes.set(single.id, single);
+        if (!single.linkedBagId) {
+          const candidate = items.find(i=>canRejoin(i,single));
+          if (candidate) {
+            const fresh = await read.item(candidate.id);
+            if (fresh && canRejoin(fresh,single)) {
+              writes.set(fresh.id, { ...fresh, quantity:fresh.quantity+1 });
+              writes.set(single.id, null);
+            }
+          }
+        }
+        const original = { ...current, quantity: 1 };
+        const delta = totalsDelta(bag, { weight: totalWeight(single)-totalWeight(original), volume:totalVolume(single)-totalVolume(original), value:totalValue(single)-totalValue(original) });
+        const message = "„" + single.name + "“ in „" + bag.name + "“" +
+          (split ? " vom Stapel getrennt und" : "") +
+          (next.linkedBagId ? " mit einem Inventar verknüpft." : " vom Inventar getrennt. Der Inhalt bleibt erhalten.");
+        return { items:writes, bags:new Map([[bag.id,delta]]), audit:makeAuditLogEntry(next.linkedBagId ? "item_linked" : "item_unlinked", message, single.id) };
+      }
       const oldTotals = {weight:totalWeight(current), volume:totalVolume(current), value:totalValue(current), count:current.quantity};
       const nextTotals = {weight:totalWeight(next), volume:totalVolume(next), value:totalValue(next), count:next.quantity};
       const bagPatches = new Map<string, Partial<Bag>>();
@@ -3943,12 +4076,14 @@ export default function App() {
       return { items:new Map([[id,next]]), bags:bagPatches, audit:makeAuditLogEntry(undoQuantity ? "item_quantity_changed" : "item_updated", `„${current.name}“ geändert. ${itemAuditDetails(current,next,bag.name,target.name)}${patch.resources ? " Ressourcen: " + next.resources!.map(r=>`${r.name} ${r.current}/${r.maximum}, ${restLabels[r.reset]}, ${r.recovery}`).join("; ") : ""}`,id) };
     });
     const after = plan?.items?.get(id);
+    if (plan?.audit?.type === "item_linked") setOperationNotice("Ein Exemplar wurde mit dem Inventar verknüpft.");
+    if (plan?.audit?.type === "item_unlinked") setOperationNotice("Verknüpfung gelöst. Der Inhalt bleibt im eigenen Inventar.");
     if (undoQuantity && after) rememberItemUndo({ before: previous, after, label: "Mengenänderung" });
     return Boolean(plan);
   }
 
   function changeItemQuantity(item: InventoryItem, quantity: number) {
-    if (Number.isSafeInteger(quantity) && quantity >= 0 && quantity !== item.quantity) {
+    if (!item.linkedBagId && Number.isSafeInteger(quantity) && quantity >= 0 && quantity !== item.quantity) {
       void updateItem(item.id, { quantity }, item, true);
     }
   }
@@ -4001,6 +4136,7 @@ export default function App() {
     if (!item || !currentBag || !targetBag) return;
     if (targetBag.id === currentBag.id) return;
     if (!canWriteBag(currentBag) || !canDepositBag(targetBag)) return;
+    setRawSyncError(null);
     setTransferTarget({ itemId, targetBagId, quantity: String(item.quantity) });
   }
 
@@ -4058,7 +4194,7 @@ export default function App() {
     const targetBagId = transferTarget.targetBagId;
     const amount = normalizeItemQuantity(transferTarget.quantity, 0); if (!amount) return;
     let candidateId: string | undefined;
-    if (firebaseConfigured && firebaseDb && activeCampaignId) {
+    if (!expected.linkedBagId && firebaseConfigured && firebaseDb && activeCampaignId) {
       try {
         const snap = await getDocs(query(collection(firebaseDb, "campaigns", activeCampaignId, "items"), where("bagId", "==", targetBagId), where("stackKey", "==", itemStackKey(expected)), limit(10)));
         candidateId = snap.docs.find(d => isSameStackItem(d.data() as InventoryItem, expected))?.id;
@@ -4072,6 +4208,16 @@ export default function App() {
       const bag = await read.bag(source.bagId); requireWrite(bag);
       const targetBag = await read.bag(targetBagId);
       if (bag.id === targetBag.id || !canDepositBag(targetBag)) throw new Error("Ungültiges Zielinventar oder fehlende Rechte.");
+      if (source.linkedBagId) {
+        if (amount !== 1) throw new Error("Verknüpfte Gegenstände werden einzeln verschoben.");
+        requireWrite(await read.bag(source.linkedBagId));
+        requireWrite(targetBag);
+        const next = { ...source, bagId: targetBagId, orderIndex: nextItemOrderIndex(targetBagId,normalizeItemCategory(source.category)), lastTransferSourceItemId:source.id, lastTransferSourceBagId:bag.id };
+        return { items:new Map([[source.id,next]]), bags:new Map([
+          [bag.id,totalsDelta(bag,{weight:-totalWeight(source),volume:-totalVolume(source),value:-totalValue(source),count:-1})],
+          [targetBag.id,totalsDelta(targetBag,{weight:totalWeight(next),volume:totalVolume(next),value:totalValue(next),count:1})]
+        ]), audit:makeAuditLogEntry("item_moved", "„" + source.name + "“ samt Verknüpfung von „" + bag.name + "“ nach „" + targetBag.name + "“ übertragen.",source.id) };
+      }
       const target = await read.item(targetId);
       if (target && (target.bagId !== targetBagId || !isSameStackItem(target,source))) throw new Error("Der Zielstapel hat sich geändert.");
       const moved = { ...source, quantity: amount };
@@ -4086,7 +4232,7 @@ export default function App() {
 
 
   function saleEntriesForBag(bagId: string) {
-    return (itemsByBag.get(bagId) ?? []).filter((item) => normalizeItemCategory(item.category) === "sale" && item.quantity > 0);
+    return (itemsByBag.get(bagId) ?? []).filter((item) => !item.linkedBagId && normalizeItemCategory(item.category) === "sale" && item.quantity > 0);
   }
 
   function saleTotalsForEntries(entries: InventoryItem[]) {
@@ -4114,6 +4260,10 @@ export default function App() {
       if(resourceSignature(itemResources(source))!==resourceSignature(itemResources(expected)))throw new Error("Die Anwendungen wurden inzwischen geändert. Bitte erneut auswählen.");
       const next={...source,quantity:1,resources:adjustResource(itemResources(source),resourceId,delta)};
       next.stackKey=itemStackKey(next);
+      if (source.linkedBagId) {
+        const resource=itemResources(next).find(r=>r.id===resourceId)!;
+        return {items:new Map([[source.id,next]]),bags:new Map([[bag.id,{}]]),audit:makeAuditLogEntry(delta>0 ? "item_resource_restored" : "item_resource_used", source.name + " · " + resource.name + " " + resource.current + "/" + resource.maximum, source.id)};
+      }
       const candidate=findStackMatch(items,bag.id,next,source.id);
       let targetId=candidate?.id ?? stackDocumentId(bag.id,next);
       if(targetId===source.id)targetId += "_used";
@@ -4182,7 +4332,7 @@ export default function App() {
       const writes = new Map<string,InventoryItem|null>(); const sold: InventoryItem[] = [];
       for (const wanted of expected) {
         const item = requireItem(await read.item(wanted.id),wanted);
-        if (normalizeItemCategory(item.category) !== "sale" || item.quantity < wanted.quantity || item.valuePerUnit !== wanted.valuePerUnit) throw new Error("Verkaufsgut oder Preis wurde inzwischen geändert. Bitte den Verkauf erneut prüfen.");
+        if (item.linkedBagId || normalizeItemCategory(item.category) !== "sale" || item.quantity < wanted.quantity || item.valuePerUnit !== wanted.valuePerUnit) throw new Error("Verkaufsgut oder Preis wurde inzwischen geändert. Bitte den Verkauf erneut prüfen.");
         sold.push({...item,quantity:wanted.quantity});
         writes.set(item.id,item.quantity===wanted.quantity ? null : {...item,quantity:item.quantity-wanted.quantity});
       }
@@ -4384,7 +4534,7 @@ export default function App() {
       : syncStatus === "connecting"
         ? "Verbinde mit Firebase..."
         : syncStatus === "error"
-          ? `Firebase Fehler: ${syncError ?? "unbekannt"}`
+          ? persistentError ? "Änderung fehlgeschlagen" : syncError ?? "Verbindung prüfen"
           : "Lokaler Modus · Firebase nicht konfiguriert";
 
   if (firebaseConfigured && !authUser) {
@@ -4567,7 +4717,7 @@ export default function App() {
             </div>
           </div>
 
-          {persistentError && <div role="alert" className="flex flex-wrap items-center gap-3 rounded-xl border border-red-500/60 bg-red-950/80 p-3 text-sm text-red-100"><span className="min-w-0 flex-1 break-words">{persistentError}</span><button className={secondaryButton} onClick={()=>{void navigator.clipboard.writeText(persistentError).catch(()=>{});}}>Fehler kopieren</button><button aria-label="Fehlermeldung schließen" className={secondaryButton} onClick={()=>setPersistentError(null)}><X className="h-4 w-4"/></button></div>}
+          {persistentError && <div role="alert" className="flex flex-wrap items-center gap-3 rounded-xl border border-red-500/60 bg-red-950/80 p-3 text-sm text-red-100"><span className="min-w-0 flex-1 break-words">{persistentError}</span><button className={secondaryButton} onClick={()=>{void navigator.clipboard.writeText(persistentError).catch(()=>{});}}>Fehler kopieren</button><button aria-label="Fehlermeldung schließen" className={secondaryButton} onClick={()=>{setPersistentError(null);setRawSyncError(null);}}><X className="h-4 w-4"/></button></div>}
           {operationBusy && <p role="status" className="text-sm">Änderung wird sicher gespeichert…</p>}
           {operationNotice && <p role="status" className="text-sm font-semibold">{operationNotice}</p>}
 
@@ -4812,6 +4962,16 @@ export default function App() {
                       <h2 className="text-2xl font-black">{selectedBag.name}</h2>
                     </div>
                     <p className={`${mutedText}`}>Ausgewählte Tasche · {canOpenBag(selectedBag) ? `${selectedItems.length} sichtbare Item-Zeilen` : "Inhalt gesperrt"}</p>
+                    {selectedBag.parentLink && <button type="button" className="mt-2 flex items-center gap-1 text-sm font-bold disabled:opacity-70"
+                      disabled={!selectedParent || !canOpenBag(selectedParent)} onClick={() => {setSearch(""); setSelectedBagId(selectedBag.parentLink!.bagId);}}>
+                      <Link2 className="h-4 w-4"/> Gewicht zählt in {selectedParent?.name ?? "übergeordnetem Inventar"}
+                    </button>}
+                    {parentLimit && <p className="mt-1 flex items-center gap-1.5 text-sm font-bold">
+                      <Scale className="h-4 w-4 shrink-0"/>
+                      {parentLimit.free === 0
+                        ? "„" + parentLimit.name + "“ ist voll. Umräumen ohne zusätzliches Gewicht ist weiter möglich."
+                        : "Noch " + formatNumber(parentLimit.free) + " lb für neue Ladung frei. Die Grenze setzt „" + parentLimit.name + "“."}
+                    </p>}
                     {selectedBag.description?.trim() && (
                       <p className={`mt-2 max-w-3xl whitespace-pre-wrap text-sm leading-relaxed ${mutedText}`}>{selectedBag.description.trim()}</p>
                     )}
@@ -4908,7 +5068,7 @@ export default function App() {
                     </div>
                   </Field>
                   <Field label="Kategorie" mutedText={mutedText}><select disabled={!canWriteBag(selectedBag)} className={`w-full rounded-xl border px-3 py-2 text-sm ${inputClass}`} value={newItem.category} onChange={(e) => setNewItem((p) => ({ ...p, category: e.target.value as ItemCategory }))}>{categorySelectOptions()}</select></Field>
-                  <Field label="Menge" mutedText={mutedText}><input className={`w-full rounded-xl border px-2 py-2 text-sm ${inputClass}`} placeholder="0" type="number" min={itemFormMode === "buy" ? 1 : 0} value={newItem.quantity} onChange={(e) => setNewItem((p) => ({ ...p, quantity: e.target.value }))} /></Field>
+                  <Field label="Menge" mutedText={mutedText}><input className={`w-full rounded-xl border px-2 py-2 text-sm ${inputClass}`} placeholder="0" type="number" min={itemFormMode === "buy" ? 1 : 0} value={newItem.quantity} disabled={!!newLinkedBagId} onChange={(e) => setNewItem((p) => ({ ...p, quantity: e.target.value }))} /></Field>
                   <Field label="Gewicht" mutedText={mutedText}><input disabled={!canWriteBag(selectedBag)} className={`w-full rounded-xl border px-2 py-2 text-sm ${inputClass}`} placeholder="lb" type="number" step="0.01" value={newItem.weightPerUnit} onChange={(e) => setNewItem((p) => ({ ...p, weightPerUnit: e.target.value }))} /></Field>
                   <Field label="Volumen" mutedText={mutedText}><input disabled={!canWriteBag(selectedBag)} className={`w-full rounded-xl border px-2 py-2 text-sm ${inputClass}`} placeholder="0" type="number" step="0.01" value={newItem.volumePerUnit} onChange={(e) => setNewItem((p) => ({ ...p, volumePerUnit: e.target.value }))} /></Field>
                   <Field label={itemFormMode === "buy" ? "Stückwert (GP)" : "Wert"} mutedText={mutedText}><input className={`w-full rounded-xl border px-2 py-2 text-sm ${inputClass}`} placeholder="gp" type="number" step="0.01" value={newItem.valuePerUnit} onChange={(e) => setNewItem((p) => ({ ...p, valuePerUnit: e.target.value }))} /></Field>
@@ -4916,6 +5076,8 @@ export default function App() {
                       <textarea aria-label="Beschreibung" rows={4} className={`block min-h-24 w-full resize-y rounded-xl border px-3 py-2 text-sm ${inputClass}`} placeholder="Beschreibung des Items" value={newItem.description} onChange={(e) => setNewItem((p) => ({ ...p, description: e.target.value }))} />
                     </Field>
                   </div>
+                  {canWriteBag(selectedBag) && <InventoryLinkField adding parent={selectedBag} bags={visibleBags} canWrite={canWriteBag} inputClass={inputClass}
+                    value={newLinkedBagId} onChange={id => setNewLink({scope:linkScope, id})} amount={Number(newItem.quantity)} weight={numberOrNull(newItem.weightPerUnit) ?? 0}/>}
                   {canWriteBag(selectedBag) && <div className="mt-3"><ResourceEditor resources={newResources} onChange={setNewResources} inputClass={inputClass} buttonClass={secondaryButton}/></div>}
                   {itemFormError && <p role="alert" className="mt-3 rounded-xl border border-red-500/60 bg-red-950 p-3 text-sm text-red-100">{itemFormError}</p>}
                   <div className="mt-3 flex flex-wrap justify-end gap-2">
@@ -4978,11 +5140,12 @@ export default function App() {
                   ) : (
                     groupedSelectedItems.flatMap(({ category, entries }) => {
                       const categoryDef = getCategoryDef(category);
-                      const categoryWeight = entries.reduce((sum, entry) => sum + totalWeight(entry), 0);
+                      const categoryWeight = entries.reduce((sum, entry) => sum + cargoWeight(entry, selectedBag), 0);
                       const categoryVolume = entries.reduce((sum, entry) => sum + totalVolume(entry), 0);
-                      const saleTotal = category === "sale" ? entries.reduce((sum, entry) => sum + totalValue(entry), 0) : 0;
+                      const saleEntries = category === "sale" ? saleEntriesForBag(selectedBag.id) : [];
+                      const saleTotal = saleEntries.reduce((sum, entry) => sum + totalValue(entry), 0);
                       const saleLocalSellTotal = category === "sale" ? tradeAdjustedValue(saleTotal, tradeRates.sellMultiplier) : 0;
-                      const saleQuantity = category === "sale" ? entries.reduce((sum, entry) => sum + entry.quantity, 0) : 0;
+                      const saleQuantity = saleEntries.reduce((sum, entry) => sum + entry.quantity, 0);
                       const collapseKey = selectedBag ? inventoryCategoryKey(selectedBag.id, category) : category;
                       const categoryCollapsed = collapsedCategoryKeys.includes(collapseKey);
                       const sectionHeader = (
@@ -5029,7 +5192,7 @@ export default function App() {
                               <div className="text-[11px] font-bold opacity-75">lokaler Verkaufspreis · Basis {formatNumber(saleTotal)} gp</div>
                             </div>
                           </div>
-                          <div className="mt-1 text-xs font-semibold opacity-80">{entries.length} Stapel · {saleQuantity} Gegenstände mit dem Tag „Verkaufsgut“ · Verkaufskurs {formatMultiplier(tradeRates.sellMultiplier)}.</div>
+                          <div className="mt-1 text-xs font-semibold opacity-80">{saleEntries.length} Stapel · {saleQuantity} verkäufliche Gegenstände (ohne verknüpfte Items) · Verkaufskurs {formatMultiplier(tradeRates.sellMultiplier)}.</div>
                         </div>
                       ) : null;
                       return categoryCollapsed ? [sectionHeader] : [
@@ -5039,6 +5202,7 @@ export default function App() {
                       const editing = editingItemId === item.id;
                       const currentBag = bags.find((bag) => bag.id === item.bagId);
                       const writable = canWriteBag(currentBag) && !operationBusy;
+                      const linkedBag = bags.find(b => b.id === item.linkedBagId);
                       const categoryEntries = entries;
                       const categoryIndex = categoryEntries.findIndex((entry) => entry.id === item.id);
                       return editing ? (
@@ -5046,6 +5210,7 @@ export default function App() {
                           <ItemEditor
                             item={item}
                             bags={visibleBags.length ? visibleBags : [selectedBag]}
+                            parent={selectedBag} canWrite={canWriteBag}
                             inputClass={inputClass}
                             primaryButton={primaryButton}
                             secondaryButton={secondaryButton}
@@ -5088,10 +5253,18 @@ export default function App() {
                                 </div>
                                 <span className={`inline-flex w-fit items-center gap-1 rounded-full border px-2 py-1 text-[10px] font-bold opacity-85 ${isDark ? "border-[#8d713e]/40 bg-[#1a130d]" : "border-[#9b7339]/25 bg-[#fff8df]"}`}>{categoryIcon(category, "h-3.5 w-3.5")} {categoryDef.shortLabel}</span>
                                 <select disabled={!writable} className={`min-w-0 rounded-xl border px-2 py-2 text-xs xl:w-[170px] ${inputClass}`} value={item.bagId} onChange={(event) => requestItemTransfer(item.id, event.target.value)} title="In andere Tasche verschieben">
-                                  {(visibleBags.length ? visibleBags : [selectedBag]).map((bag) => <option key={bag.id} value={bag.id} disabled={!canDepositBag(bag)}>{bag.name}{canDepositBag(bag) ? "" : " (kein Hineinlegen)"}</option>)}
+                                  {(visibleBags.length ? visibleBags : [selectedBag]).map((bag) => {
+                                    let reason = canDepositBag(bag) ? "" : "kein Hineinlegen";
+                                    if (item.linkedBagId && bag.id !== item.bagId && !reason) {
+                                      if (!canWriteBag(linkedBag) || !canWriteBag(bag)) reason = "Bearbeitungsrechte fehlen";
+                                      else if (linkedBag) reason = linkReason(bag,{...linkedBag,parentLink:null},bags)
+                                        || (firebaseConfigured && bag.access?.targetMode === "dm" && linkedBag.access?.targetMode !== "dm" ? "Ziel nur für DM sichtbar" : "");
+                                    }
+                                    return <option key={bag.id} value={bag.id} disabled={!!reason}>{bag.name}{reason ? " (" + reason + ")" : ""}</option>;
+                                  })}
                                 </select>
                                 <button className={`${secondaryButton} px-3 py-2`} onClick={() => setEditingItemId(item.id)} disabled={!writable}><Pencil className="h-4 w-4" /> Bearbeiten</button>
-                                <button className={`${dangerButton} px-3 py-2`} onClick={() => setDeleteTarget({ kind: "item", id: item.id, label: item.name })} disabled={!writable}><Trash2 className="h-4 w-4" /> Löschen</button>
+                                <button className={`${dangerButton} px-3 py-2`} onClick={() => setDeleteTarget({ kind: "item", id: item.id, label: item.name })} disabled={!writable || !!item.linkedBagId} title={item.linkedBagId ? "Zum Löschen erst die Verknüpfung lösen" : undefined}><Trash2 className="h-4 w-4" /> Löschen</button>
                               </div>
 
                               <div className="mt-2 flex flex-col gap-2 2xl:flex-row 2xl:items-center 2xl:justify-between">
@@ -5107,25 +5280,33 @@ export default function App() {
                                 <div className="flex flex-wrap items-center gap-2 2xl:justify-end">
                                   <div className={`grid h-10 shrink-0 grid-cols-[auto_28px_56px_28px] items-center gap-1 rounded-full border px-2 text-xs shadow-inner ${isDark ? "border-[#8d713e]/50 bg-[#2f2316]" : "border-[#9b7339]/35 bg-[#f1ddb3]"}`}>
                                     <span className="pr-1 font-semibold opacity-75">Menge</span>
-                                    <button disabled={!writable} className={`flex h-7 w-7 items-center justify-center rounded-full border transition hover:scale-105 disabled:opacity-30 ${isDark ? "border-[#8d713e]/60 bg-[#1a130d] hover:bg-[#3a2a16]" : "border-[#9b7339]/45 bg-[#fff8df] hover:bg-[#ead6a9]"}`} onClick={() => changeItemQuantity(item, item.quantity - 1)} title="Menge verringern"><span className="relative -top-[2px] flex h-4 w-4 items-center justify-center text-lg font-black leading-none">−</span></button>
+                                    <button disabled={!writable || !!item.linkedBagId} className={`flex h-7 w-7 items-center justify-center rounded-full border transition hover:scale-105 disabled:opacity-30 ${isDark ? "border-[#8d713e]/60 bg-[#1a130d] hover:bg-[#3a2a16]" : "border-[#9b7339]/45 bg-[#fff8df] hover:bg-[#ead6a9]"}`} onClick={() => changeItemQuantity(item, item.quantity - 1)} title="Menge verringern"><span className="relative -top-[2px] flex h-4 w-4 items-center justify-center text-lg font-black leading-none">−</span></button>
                                     <ItemQuantityInput
                                       item={item}
-                                      disabled={!writable}
+                                      disabled={!writable || !!item.linkedBagId}
                                       className={`h-7 w-[56px] rounded-lg border px-0 text-center text-sm font-black leading-none tabular-nums ${inputClass}`}
                                       onCommit={changeItemQuantity}
                                     />
-                                    <button disabled={!writable} className={`flex h-7 w-7 items-center justify-center rounded-full border transition hover:scale-105 disabled:opacity-30 ${isDark ? "border-[#8d713e]/60 bg-[#1a130d] hover:bg-[#3a2a16]" : "border-[#9b7339]/45 bg-[#fff8df] hover:bg-[#ead6a9]"}`} onClick={() => changeItemQuantity(item, item.quantity + 1)} title="Menge erhöhen"><span className="relative -top-[2px] flex h-4 w-4 items-center justify-center text-lg font-black leading-none">+</span></button>
+                                    <button disabled={!writable || !!item.linkedBagId} className={`flex h-7 w-7 items-center justify-center rounded-full border transition hover:scale-105 disabled:opacity-30 ${isDark ? "border-[#8d713e]/60 bg-[#1a130d] hover:bg-[#3a2a16]" : "border-[#9b7339]/45 bg-[#fff8df] hover:bg-[#ead6a9]"}`} onClick={() => changeItemQuantity(item, item.quantity + 1)} title="Menge erhöhen"><span className="relative -top-[2px] flex h-4 w-4 items-center justify-center text-lg font-black leading-none">+</span></button>
                                   </div>
 
-                                  <InlineItemValueStat label="Gewicht" unit="lb" single={item.weightPerUnit ?? 0} stack={totalWeight(item)} />
+                                  <InlineItemValueStat label="Gewicht" unit="lb" single={item.linkedBagId ? cargoWeight(item, currentBag) : item.weightPerUnit ?? 0} stack={cargoWeight(item, currentBag)} />
                                   <InlineItemValueStat label="Volumen" single={item.volumePerUnit ?? 0} stack={totalVolume(item)} />
                                   <InlineItemValueStat label="Wert" unit="gp" single={item.valuePerUnit ?? 0} stack={totalValue(item)} />
                                   <InlineLocalTradeValueStat baseSingle={item.valuePerUnit ?? 0} baseStack={totalValue(item)} rates={tradeRates} />
                                 </div>
                               </div>
 
+                              {item.linkedBagId && <div className="mt-2 flex flex-wrap items-center gap-2 rounded-xl border border-current/20 px-3 py-2 text-xs">
+                                <Link2 className="h-4 w-4"/>
+                                <button type="button" className="font-bold underline underline-offset-2 disabled:no-underline" disabled={!linkedBag || !canOpenBag(linkedBag)}
+                                  onClick={() => {setSearch(""); setSelectedBagId(item.linkedBagId!);}}>{linkedBag?.name ?? "Verknüpftes Inventar"}</button>
+                                <span>{formatNumber(item.weightPerUnit ?? 0)} lb Eigengewicht + {formatNumber(currentBag?.linkedWeights?.[item.linkedBagId], "…")} lb Inhalt</span>
+                                <strong>= {formatNumber(cargoWeight(item, currentBag))} lb</strong>
+                                {normalizeItemCategory(item.category)==="sale" && <span>Vor dem Verkauf die Verknüpfung lösen.</span>}
+                              </div>}
                               {!!itemResources(item).length && <div className="mt-2 space-y-2">{itemResources(item).map(r=><ResourceControls key={r.id} resource={r} canEdit={writable} onAdjust={delta=>changeItemResource(item.id,r.id,delta)} inputClass={inputClass} buttonClass={secondaryButton}/>)}</div>}
-                              {normalizeItemCategory(item.category)==="sale" && <button className={`${primaryButton} mt-2 px-3 py-1.5 text-xs`} disabled={!writable||item.quantity<1} onClick={()=>setSaleConfirmTarget({bagId:item.bagId,itemId:item.id,quantity:"1"})}><Coins className="h-4 w-4"/> Verkaufen</button>}
+                              {!item.linkedBagId && normalizeItemCategory(item.category)==="sale" && <button className={`${primaryButton} mt-2 px-3 py-1.5 text-xs`} disabled={!writable||item.quantity<1} onClick={()=>setSaleConfirmTarget({bagId:item.bagId,itemId:item.id,quantity:"1"})}><Coins className="h-4 w-4"/> Verkaufen</button>}
 
                               <div className="mt-2 flex min-w-0 items-start gap-2">
                             <button
@@ -5173,7 +5354,7 @@ export default function App() {
 
       {purchaseTarget?.scope === inventoryScope && (
         <PurchaseDialog
-          itemName={purchaseTarget.item.name}
+          itemName={purchaseTarget.item.name + (purchaseTarget.item.linkedBagId ? " · Verknüpft mit „" + (bags.find(b => b.id === purchaseTarget.item.linkedBagId)?.name ?? "Inventar") + "“" : "")}
           quantity={purchaseTarget.item.quantity}
           bagName={purchaseTarget.bagName}
           price={purchaseTarget.price}
@@ -5263,10 +5444,11 @@ export default function App() {
             <div className={`w-full max-w-xl rounded-3xl border p-6 shadow-2xl ${isDark ? "border-[#8d713e]/55 bg-[#1b140e]/98" : "border-[#8a6a35]/35 bg-[#f8edd2]/98"}`}>
               <h3 className="mb-2 text-xl font-black">Item übertragen</h3>
               <p className={`mb-4 text-sm ${mutedText}`}>
-                Wähle, wie viele Stück übertragen werden sollen. Der Rest bleibt im Quellinventar.
+                {item?.linkedBagId ? "Der Gegenstand wird mit seiner Inventarverknüpfung verschoben." : "Wähle, wie viele Stück übertragen werden sollen. Der Rest bleibt im Quellinventar."}
               </p>
 
               <div className={`mb-4 rounded-2xl border p-4 ${isDark ? "border-[#7b6237]/35 bg-[#1d150e]/70" : "border-[#9b7339]/25 bg-[#fff8df]/70"}`}>
+                {syncError && <p role="alert" className="mb-2 rounded-xl bg-red-950 p-2 text-sm text-red-100">{syncError}</p>}
                 <div className="mb-3 text-lg font-black">{item?.name ?? "Unbekanntes Item"}</div>
                 <div className="grid gap-2 text-sm sm:grid-cols-2">
                   <div><span className={mutedText}>Von:</span> <span className="font-bold">{sourceBag?.name ?? "—"}</span></div>
@@ -5320,7 +5502,7 @@ export default function App() {
 
               {previewItem && (
                 <div className="mb-5 grid grid-cols-1 gap-2 text-xs sm:grid-cols-3">
-                  <ItemValueStat label="Gewicht bewegt" unit="lb" single={previewItem.weightPerUnit ?? 0} stack={totalWeight(previewItem)} />
+                  <ItemValueStat label="Gewicht bewegt" unit="lb" single={previewItem.weightPerUnit ?? 0} stack={cargoWeight(previewItem, bags.find(b => b.id === previewItem.bagId))} />
                   <ItemValueStat label="Volumen bewegt" single={previewItem.volumePerUnit ?? 0} stack={totalVolume(previewItem)} />
                   <ItemValueStat label="Wert bewegt" unit="gp" single={previewItem.valuePerUnit ?? 0} stack={totalValue(previewItem)} />
                 </div>
@@ -6772,8 +6954,48 @@ function InlineDescriptionEditor({
   );
 }
 
-function ItemEditor({ item, inputClass, primaryButton, secondaryButton, onSave, onCancel }: { item: InventoryItem; bags: Bag[]; inputClass: string; primaryButton: string; secondaryButton: string; onSave: (patch: Partial<InventoryItem>, baseline: InventoryItem) => Promise<void> | void; onCancel: () => void }) {
+function InventoryLinkField({parent, bags, canWrite, inputClass, value, onChange, current, amount, weight, adding = false}: {
+  parent: Bag; bags: Bag[]; canWrite: (bag: Bag) => boolean; inputClass: string; value: string;
+  onChange: (id: string) => void; current?: string; amount: number; weight: number; adding?: boolean;
+}) {
+  const target = bags.find(b => b.id === value);
+  const locked = !!current && !bags.some(b => b.id === current && canWrite(b));
+  const options = bags.map(b => ({
+    bag: b, reason: linkReason(parent, b, bags, current)
+      || (!canWrite(b) ? "Keine Bearbeitungsrechte" : "")
+      || (firebaseConfigured && parent.access?.targetMode === "dm" && b.access?.targetMode !== "dm" ? "Ziel ist für Spieler sichtbar" : "")
+  }));
+  return <div className="mt-3 rounded-xl border border-current/20 p-3 text-xs">
+    <div className="flex flex-wrap items-center gap-2">
+      <label className="flex min-w-0 flex-1 flex-wrap items-center gap-2">
+        <span className="flex items-center gap-1.5 font-bold"><Link2 className="h-4 w-4"/> Verknüpftes Inventar</span>
+        <select aria-label="Verknüpftes Inventar" className={`min-w-0 w-full rounded-xl border px-3 py-2 text-sm sm:w-auto sm:max-w-sm ${inputClass}`}
+          value={value} onChange={e => onChange(e.target.value)} disabled={locked || (adding && amount !== 1 && !value)}>
+          <option value="">{current ? "Verknüpfung lösen" : "Ohne Verknüpfung"}</option>
+          {value && !target && <option value={value} disabled>Inventar nicht sichtbar</option>}
+          {options.map(({bag,reason}) => <option key={bag.id} value={bag.id} disabled={!!reason}>
+            {bag.name} · {reason || formatNumber(bag.currentWeight) + " lb"}
+          </option>)}
+        </select>
+      </label>
+      {current && value && !locked && <button type="button" className="rounded-lg border border-current/30 px-3 py-2 font-bold" onClick={()=>onChange("")}>Verknüpfung lösen</button>}
+    </div>
+    <div aria-live="polite" className="mt-2 leading-5 opacity-85">
+      {locked ? "Nur mit Bearbeitungsrechten für beide Inventare änderbar." :
+        value && target ? <>
+          <strong>{formatNumber(weight)} lb Eigengewicht + {formatNumber(target.currentWeight)} lb Inhalt = {formatNumber(weight + (target.currentWeight ?? 0))} lb</strong>
+          {!adding && amount > 1 && <div>Ein Exemplar wird verknüpft. Die übrigen {amount - 1} bleiben unverändert im Stapel. Deine Eingaben gelten nur für das einzelne Exemplar.</div>}
+          {target.access?.targetMode === "dm" && parent.access?.targetMode !== "dm" && <div>Das Gewicht des Inhalts wird im übergeordneten Inventar sichtbar.</div>}
+        </> : current ? "Beim Speichern wird nur die Verbindung gelöst. Alle Gegenstände bleiben erhalten." :
+        adding && amount !== 1 ? "Bei mehreren Exemplaren kannst du nach dem Hinzufügen über Bearbeiten eines davon verknüpfen." :
+        "Optional · Der Inhalt zählt zum Gewicht dieses Gegenstands. Trage als Gewicht nur das Eigengewicht ein."}
+    </div>
+  </div>;
+}
+
+function ItemEditor({ item, bags, parent, canWrite, inputClass, primaryButton, secondaryButton, onSave, onCancel }: { item: InventoryItem; bags: Bag[]; parent: Bag; canWrite: (bag: Bag) => boolean; inputClass: string; primaryButton: string; secondaryButton: string; onSave: (patch: Partial<InventoryItem>, baseline: InventoryItem) => Promise<void> | void; onCancel: () => void }) {
   const [baseline] = useState(()=>structuredClone(item));
+  const [link, setLink] = useState(item.linkedBagId ?? "");
   const [name, setName] = useState(item.name ?? "");
   const [quantity, setQuantity] = useState(String(normalizeItemQuantity(item.quantity, 1)));
   const [weight, setWeight] = useState(item.weightPerUnit?.toString() ?? "");
@@ -6798,7 +7020,7 @@ function ItemEditor({ item, inputClass, primaryButton, secondaryButton, onSave, 
 
       <div className="grid gap-3 md:grid-cols-2 xl:grid-cols-3">
         <label className="space-y-1 text-xs"><span className="block px-1 opacity-75">Name</span><input className={`w-full rounded-xl border px-3 py-2 text-sm ${inputClass}`} value={name} onChange={(e) => setName(e.target.value)} placeholder="Itemname" /></label>
-        <label className="space-y-1 text-xs"><span className="block px-1 opacity-75">Menge</span><input className={`w-full rounded-xl border px-3 py-2 text-sm ${inputClass}`} value={quantity} onChange={(e) => setQuantity(e.target.value)} type="number" min="0" placeholder="0" /></label>
+        <label className="space-y-1 text-xs"><span className="block px-1 opacity-75">Menge</span><input className={`w-full rounded-xl border px-3 py-2 text-sm ${inputClass}`} value={quantity} disabled={!!link || !!baseline.linkedBagId} onChange={(e) => setQuantity(e.target.value)} type="number" min="0" placeholder="0" /></label>
         <label className="space-y-1 text-xs"><span className="block px-1 opacity-75">Kategorie</span><select className={`w-full rounded-xl border px-3 py-2 text-sm ${inputClass}`} value={category} onChange={(e) => setCategory(e.target.value as ItemCategory)}>{categorySelectOptions()}</select></label>
         <label className="space-y-1 text-xs"><span className="block px-1 opacity-75">Gewicht pro Stück</span><input className={`w-full rounded-xl border px-3 py-2 text-sm ${inputClass}`} value={weight} onChange={(e) => setWeight(e.target.value)} type="number" step="0.01" placeholder="0.5" /></label>
         <label className="space-y-1 text-xs"><span className="block px-1 opacity-75">Volumen pro Stück</span><input className={`w-full rounded-xl border px-3 py-2 text-sm ${inputClass}`} value={volume} onChange={(e) => setVolume(e.target.value)} type="number" step="0.01" placeholder="0.2" /></label>
@@ -6827,11 +7049,14 @@ function ItemEditor({ item, inputClass, primaryButton, secondaryButton, onSave, 
         </label>
       </div>
 
+      <InventoryLinkField parent={parent} bags={bags} canWrite={canWrite} inputClass={inputClass} value={link}
+        current={baseline.linkedBagId} onChange={id => { setLink(id); if (id) setQuantity(String(baseline.quantity)); }}
+        amount={baseline.quantity} weight={numberOrNull(weight) ?? 0}/>
       {!resources.length && !!defaults.length && <button className={secondaryButton} onClick={()=>setResources(defaults)}>Ressourcen aus Katalog übernehmen</button>}
       <ResourceEditor resources={resources} onChange={setResources} inputClass={inputClass} buttonClass={secondaryButton}/>
 
       <div className="flex flex-wrap gap-2">
-        <button className={`${primaryButton} px-4 py-2`} disabled={saving || !!resourceError(resources)} onClick={async () => {setSaving(true);try{await onSave({ resources, name: name.trim() || item.name, quantity: normalizeItemQuantity(quantity, 0), weightPerUnit: numberOrNull(weight), volumePerUnit: numberOrNull(volume), valuePerUnit: numberOrNull(value), description: description.trim(), notes: notes.trim(), category }, baseline);}finally{setSaving(false);}}}><Save className="h-4 w-4" /> Speichern</button>
+        <button className={`${primaryButton} px-4 py-2`} disabled={saving || !!resourceError(resources)} onClick={async () => {setSaving(true);try{await onSave({ linkedBagId: link || undefined, resources, name: name.trim() || item.name, quantity: normalizeItemQuantity(quantity, 0), weightPerUnit: numberOrNull(weight), volumePerUnit: numberOrNull(volume), valuePerUnit: numberOrNull(value), description: description.trim(), notes: notes.trim(), category }, baseline);}finally{setSaving(false);}}}><Save className="h-4 w-4" /> Speichern</button>
         <button className={`${secondaryButton} px-4 py-2`} onClick={onCancel}><X className="h-4 w-4" /> Abbrechen</button>
       </div>
     </div>

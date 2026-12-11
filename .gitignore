@@ -3,3 +3,6 @@ node_modules
 dist
 .env
 .env.local
+.firebase-test-local.json
+firestore-debug.log
+test-results/

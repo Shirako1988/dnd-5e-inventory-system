@@ -4,6 +4,7 @@ import {readFileSync} from 'node:fs';
 import {initializeTestEnvironment,assertFails,assertSucceeds,type RulesTestEnvironment} from '@firebase/rules-unit-testing';
 import {doc,setDoc,getDoc,updateDoc,writeBatch,deleteDoc,onSnapshot,type Firestore} from 'firebase/firestore';
 import {assertUnchangedItemFields} from '../src/itemEditGuard';
+import {readInventoryBackup,verifyBackupLinks} from '../src/inventoryBackup';
 import {commitInventoryOperation} from '../src/inventoryStore';
 import {purchasePaymentOptions, settlePurchaseQuote, type PurchaseQuote} from '../src/purchase';
 import {joinCampaignMembership,openCampaignMembership,recoverOwnedCampaigns,setCampaignHidden} from '../src/campaignMembership';
@@ -346,4 +347,298 @@ test('read-only membership cannot replace either item or bag images',async()=>{
   const b=await read.bag('a');return {bags:new Map([[b.id,{imageUrl:'https://i.postimg.cc/Test/new.png'}]])};
  }));
  assert.deepEqual((await getDoc(itemRef)).data(),beforeItem);assert.deepEqual((await getDoc(bagRef)).data(),beforeBag);
+});
+
+async function linkBag(parent:string,child:string,id='holder-'+child,user='player') {
+  return commitInventoryOperation(db(user),'c',user, async read=>{
+    const b=await read.bag(parent);
+    await read.item(id);
+    return {items:new Map([[id,{...item(id),bagId:parent,quantity:1,linkedBagId:child}]]),
+      bags:new Map([[parent,{currentWeight:b.currentWeight!+1,itemCount:b.itemCount!+1}]])};
+  });
+}
+async function seedBags(...ids:string[]){
+  await env.withSecurityRulesDisabled(async ctx=>{
+    for(const id of ids) await ctx.firestore().doc(base+'/bags/'+id).set(bag(id));
+  });
+}
+const loadBag=async(id:string)=>(await getDoc(doc(db('dm'),base,'bags',id))).data() as Bag;
+const adjustLoad=(id:string,n:number,user='player')=>commitInventoryOperation(db(user),'c',user,async read=>{
+  const b=await read.bag(id);
+  return {bags:new Map([[id,{currentWeight:b.currentWeight!+n}]])};
+});
+
+test('links: split, guard and detach preserve the whole child and the other copies', async()=>{
+  const d=db();
+  await commitInventoryOperation(d,'c','player',async read=>{
+    await read.bag('a'); const original=(await read.item('goods'))!; await read.item('single');
+    return {items:new Map([['goods',{...original,quantity:2}],['single',{...original,id:'single',quantity:1,linkedBagId:'b'}]]),
+      bags:new Map([['a',{currentWeight:3}]])};
+  });
+  assert.equal((await loadBag('a')).currentWeight,6);
+  assert.deepEqual((await loadBag('b')).parentLink,{bagId:'a',itemId:'single'});
+  await assertFails(updateDoc(doc(d,base,'items','single'),{quantity:2,updatedBy:'player'}));
+  await assertFails(deleteDoc(doc(d,base,'items','single')));
+  await assertFails(deleteDoc(doc(db('dm'),base,'bags','b')));
+  await assertFails(updateDoc(doc(d,base,'bags','b'),{currentWeight:7,updatedBy:'player',linkRevision:2,linkChanges:[]}));
+  await assertFails(updateDoc(doc(d,base,'bags','a'),{currentWeight:3,updatedBy:'player'}));
+  await assertFails(updateDoc(doc(d,base,'items','goods'),{quantity:40,updatedBy:'player'}));
+  await assertFails(setDoc(doc(d,base,'items','duplicate'),{...item('duplicate'),quantity:1,linkedBagId:'b',updatedBy:'player'}));
+  await commitInventoryOperation(d,'c','player',async read=>{
+    await read.bag('a');const holder=(await read.item('single'))!;
+    return {items:new Map([['single',{...holder,linkedBagId:undefined}]]),bags:new Map([['a',{}]])};
+  });
+  assert.equal((await loadBag('a')).currentWeight,3);
+  assert.equal((await loadBag('b')).parentLink,null);
+  assert.equal((await loadBag('b')).currentWeight,3);
+  assert.equal((await getDoc(doc(d,base,'items','goods'))).data()?.quantity,2);
+});
+test('links: competing users reserve exactly one holder for an inventory',async()=>{
+  await seedBags('c');
+  const results=await Promise.allSettled([linkBag('a','b','one'),linkBag('c','b','two','player2')]);
+  assert.equal(results.filter(r=>r.status==='fulfilled').length,1,JSON.stringify(results));
+  assert.equal((await loadBag('a')).currentWeight!+(await loadBag('c')).currentWeight!,10);
+});
+test('links: a four-level chain propagates weight, protects the outer hard limit and rejects cycles',async()=>{
+  await seedBags('c','d','e','f');
+  await linkBag('a','b'); await linkBag('b','c'); await linkBag('c','d'); await linkBag('d','e');
+  assert.equal((await loadBag('a')).currentWeight,19);
+  await assert.rejects(linkBag('e','f'),/vier/);
+  await assert.rejects(linkBag('e','a'),/Kreis/);
+  await updateDoc(doc(db('dm'),base,'bags','a'),{kind:'container', maxWeight:20});
+  await adjustLoad('e',1);
+  assert.equal((await loadBag('a')).currentWeight,20);
+  await assert.rejects(adjustLoad('e',0.02),/Kapazität/);
+  assert.equal((await loadBag('e')).currentWeight,4);
+  await assertFails(updateDoc(doc(db('dm'),base,'bags','a'),{currentWeight:21,updatedBy:'dm',linkChanges:[],linkRevision:(await loadBag('a')).linkRevision!+1}));
+  await adjustLoad('e',-1);
+  assert.equal((await loadBag('a')).currentWeight,19);
+});
+test('links: child writer can propagate exact weight to a locked parent only',async()=>{
+  await linkBag('a','b');
+  await updateDoc(doc(db('dm'),base,'bags','a'),{'access.writeMode':'dm','access.depositMode':'dm','access.readMode':'dm'});
+  await adjustLoad('b',2);
+  assert.equal((await loadBag('a')).currentWeight,9);
+  await assertFails(updateDoc(doc(db(),base,'bags','a'),{currentWeight:8,linkRevision:3,updatedBy:'player',linkChanges:['b']}));
+  await assertFails(updateDoc(doc(db(),base,'bags','a'),{currency:pouch(8)}));
+  await assertFails(getDoc(doc(db(),base,'items','goods')));
+});
+test('links: player cannot attach a read-only inventory or forge a reverse pointer',async()=>{
+  await updateDoc(doc(db('dm'),base,'bags','b'),{'access.writeMode':'dm'});
+  await assertFails(linkBag('a','b'));
+  await assertFails(updateDoc(doc(db(),base,'bags','a'),{parentLink:{itemId:'ghost',bagId:'b'},linkRevision:1,updatedBy:'player',linkChanges:[]}));
+  assert.equal((await loadBag('a')).currentWeight,3);
+});
+test('links: shifting between siblings and moving a linked holder preserve the common ancestor',async()=>{
+  await seedBags('c','d');
+  await linkBag('a','b');await linkBag('a','c');await linkBag('b','d');
+  await updateDoc(doc(db('dm'),base,'bags','a'),{kind:'container',maxWeight:15});
+  await commitInventoryOperation(db(),'c','player',async read=>{
+    const b=await read.bag('b'),c=await read.bag('c');
+    return {bags:new Map([['b',{currentWeight:b.currentWeight!-1}],['c',{currentWeight:c.currentWeight!+1}]])};
+  });
+  await commitInventoryOperation(db(),'c','player',async read=>{
+    const b=await read.bag('b'),c=await read.bag('c'),i=(await read.item('holder-d'))!;
+    return {items:new Map([[i.id,{...i,bagId:'c'}]]),bags:new Map([['b',{currentWeight:b.currentWeight!-1}],['c',{currentWeight:c.currentWeight!+1}]])};
+  });
+  assert.equal((await loadBag('a')).currentWeight,15);
+  assert.equal((await loadBag('d')).parentLink?.bagId,'c');
+});
+
+test('links: all eight resources can be attached, consumed and moved in an existing chain',async()=>{
+  await seedBags('c','d');
+  await linkBag('a','b');
+  const resources=Array.from({length:8},(_,i)=>({id:'r'+i,name:'Use '+i,current:1,maximum:1,reset:'dawn' as const,recovery:'all'}));
+  await commitInventoryOperation(db(),'c','player',async read=>{
+    const b=await read.bag('b');await read.item('full');
+    return {items:new Map([['full',{...item('full'),quantity:1,bagId:'b',linkedBagId:'c',resources}]]),
+      bags:new Map([['b',{currentWeight:b.currentWeight!+1,itemCount:4}]])};
+  });
+  await commitInventoryOperation(db(),'c','player',async read=>{
+    await read.bag('b');const i=(await read.item('full'))!;
+    return {items:new Map([['full',{...i,resources:resources.map(r=>({...r,current:0}))}]]),bags:new Map([['b',{}]])};
+  });
+  assert.equal((await getDoc(doc(db(),base,'items','full'))).data()?.resources[7].current,0);
+  assert.equal((await loadBag('a')).currentWeight,11);
+  await commitInventoryOperation(db(),'c','player',async read=>{
+    await read.bag('b');await read.bag('d');const i=(await read.item('full'))!;
+    return {items:new Map([['full',{...i,bagId:'d'}]]),bags:new Map([['b',{currentWeight:6}],['d',{currentWeight:4}]])};
+  });
+  assert.equal((await loadBag('d')).currentWeight,7);
+});
+test('links: a purchase with change cannot overfill an outer container', async()=>{
+  await seedBags('w');
+  await env.withSecurityRulesDisabled(async ctx=>{
+    await ctx.firestore().doc(base+'/bags/a').update({currency:platinumQuote.wallet,currentWeight:3.2});
+  });
+  await linkBag('w','a');
+  const d=db('dm');
+  await updateDoc(doc(d,base,'bags','w'),{kind:'container', maxWeight:8.2});
+  await assert.rejects(buyWithPlatinum(db(),'player','linked-purchase'),/Kapazität/);
+  assert.equal((await loadBag('a')).currency!.pp,10);
+  assert.equal((await getDoc(doc(d,base,'items','linked-purchase'))).exists(),false);
+  await updateDoc(doc(d,base,'bags','w'),{maxWeight:8.36});
+  await buyWithPlatinum(db(),'player','linked-purchase');
+  assert.equal((await loadBag('w')).currentWeight,8.36);
+});
+test('links: DM restores and removes a linked snapshot through the maintenance gate',async()=>{
+  await linkBag('a','b');
+  const d=db('dm'),a=await loadBag('a'),b=await loadBag('b');
+  const holder=(await getDoc(doc(d,base,'items','holder-b'))).data()!;
+  const del=writeBatch(d);
+  del.delete(doc(d,base,'items','holder-b'));del.delete(doc(d,base,'bags','a'));del.delete(doc(d,base,'bags','b'));
+  del.update(doc(d,base),{maintenanceRevision:1});
+  await assertSucceeds(del.commit());
+  const restore=writeBatch(d);
+  restore.set(doc(d,base,'bags','a'),a);restore.set(doc(d,base,'bags','b'),b);restore.set(doc(d,base,'items','holder-b'),holder);
+  restore.update(doc(d,base),{maintenanceRevision:2});
+  await assertSucceeds(restore.commit());
+  await adjustLoad('b',1);
+  assert.equal((await loadBag('a')).currentWeight,8);
+});
+
+test('links: two concurrent loads that separately fit cannot overfill an ancestor',async()=>{
+  await seedBags('c');
+  await linkBag('a','b');await linkBag('a','c');
+  await updateDoc(doc(db('dm'),base,'bags','a'),{kind:'container',maxWeight:12});
+  const result=await Promise.allSettled([adjustLoad('b',1),adjustLoad('c',1,'player2')]);
+  assert.equal(result.filter(r=>r.status==='fulfilled').length,1);
+  assert.equal((await loadBag('a')).currentWeight,12);
+  assert.equal((await loadBag('b')).currentWeight!+(await loadBag('c')).currentWeight!,7);
+});
+test('links: image and bag metadata are editable, unverified reverse and weight changes fail',async()=>{
+  await linkBag('a','b');
+  for (const id of ['a','b']) {
+    await commitInventoryOperation(db(),'c','player',async read=>{
+      await read.bag(id);
+      return {bags:new Map([[id,{imageUrl:'https://example.test/linked.png'}]])};
+    });
+    const b=await loadBag(id);
+    assert.equal(b.imageUrl,'https://example.test/linked.png');
+    await assertFails(updateDoc(doc(db(),base,'bags',id),{currentWeight:9,linkRevision:b.linkRevision!+1,mutationVersion:b.mutationVersion!+1,updatedBy:'player',linkChanges:['b'],linkedWeights:{b:9},linkedDepths:{b:1},linkedTotal:9}));
+  }
+});
+test('links: a shared ancestor load is not double counted when moving up from its child',async()=>{
+  await linkBag('a','b');
+  await updateDoc(doc(db('dm'),base,'bags','a'),{kind:'container',maxWeight:7});
+  await commitInventoryOperation(db(),'c','player',async read=>{
+    const a=await read.bag('a'),b=await read.bag('b');
+    return {bags:new Map([['a',{currentWeight:a.currentWeight!+2}],['b',{currentWeight:b.currentWeight!-2}]])};
+  });
+  const a=await loadBag('a');
+  assert.equal(a.currentWeight,7);
+  assert.deepEqual(a.linkedWeights,{b:1});
+});
+test('links: a child containing a container cannot be hidden behind a DM-only parent',async()=>{
+  await updateDoc(doc(db('dm'),base,'bags','a'),{'access.targetMode':'dm'});
+  await assertFails(linkBag('a','b','hidden','dm'));
+});
+
+test('links: full backup includes closed bags and refreshes changed mirror content safely',async()=>{
+  const d=db('dm');
+  await env.withSecurityRulesDisabled(async ctx=>{
+    await ctx.firestore().doc(base+'/items/supply').set({...item('supply'),bagId:'b'});
+  });
+  await linkBag('a','b');
+  const snapshot={bags:[] as Bag[],items:[] as InventoryItem[],members:[],auditLog:[]};
+  await readInventoryBackup(d,'c',snapshot,null);
+  assert.deepEqual(snapshot.items.map(i=>i.id).sort(),['goods','holder-b','supply']);
+  verifyBackupLinks(snapshot,true);
+  assert.throws(()=>verifyBackupLinks({...snapshot,items:snapshot.items.filter(i=>i.id!=='supply')},true),/Unvollständige/);
+  const emptyUi={...snapshot,items:[],bags:[]};
+  await readInventoryBackup(d,'c',emptyUi,snapshot);
+  assert.equal(emptyUi.items.length,3);
+  await commitInventoryOperation(db(),'c','player',async read=>{
+    await read.bag('b');const i=(await read.item('supply'))!;
+    return {bags:new Map([['b',{currentWeight:4,itemCount:4}]]),items:new Map([[i.id,{...i,quantity:4}]])};
+  });
+  const mirror={...snapshot,items:[] as InventoryItem[],bags:[await loadBag('a'),await loadBag('b')]};
+  await readInventoryBackup(d,'c',mirror,snapshot);
+  assert.equal(mirror.items.find(i=>i.id==='supply')!.quantity,4);
+  assert.equal(mirror.bags[0].currentWeight,8);
+  assert.equal(snapshot.items.find(i=>i.id==='supply')!.quantity,3);
+  verifyBackupLinks(mirror,true);
+  await assertFails(readInventoryBackup(db('outsider'),'c',{...mirror},null));
+});
+test('links: moving inside a full bag does not require writing an unchanged locked ancestor',async()=>{
+  await seedBags('c');
+  await linkBag('a','b');await linkBag('b','c');
+  await updateDoc(doc(db('dm'),base,'bags','a'),{'access.writeMode':'dm','access.depositMode':'dm'});
+  await updateDoc(doc(db('dm'),base,'bags','b'),{kind:'container',maxWeight:7});
+  const old=await loadBag('a');
+  const result=await commitInventoryOperation(db(),'c','player',async read=>{
+    await read.bag('b');await read.bag('c');await read.item('transferred');
+    return {bags:new Map([['b',{currentWeight:6}],['c',{currentWeight:4}]]),
+      items:new Map([['transferred',{...item('transferred'),bagId:'c',quantity:1}]])};
+  });
+  assert.equal(result.bags.has('a'),false);
+  assert.deepEqual(await loadBag('a'),old);
+});
+
+test('links: real item transfer across two independent four-link chains fits the rules budget',async()=>{
+  await seedBags('c','d','e','f','g','h','i','j');
+  for(const [parent,child] of [['a','b'],['b','c'],['c','d'],['d','e'],['f','g'],['g','h'],['h','i'],['i','j']])await linkBag(parent,child);
+  await env.withSecurityRulesDisabled(async ctx=>{
+    await ctx.firestore().doc(base+'/items/supply').set({...item('supply'),bagId:'e'});
+  });
+  await commitInventoryOperation(db(),'c','player',async read=>{
+    await read.bag('e');await read.bag('j');
+    const supply=(await read.item('supply'))!;
+    await read.item('moved');
+    return {bags:new Map([['e',{currentWeight:0,itemCount:0}],['j',{currentWeight:6,itemCount:6}]]),
+      items:new Map<string,InventoryItem|null>([['supply',null],['moved',{...supply,id:'moved',bagId:'j'}]])};
+  });
+  assert.equal((await loadBag('a')).currentWeight,16);
+  assert.equal((await loadBag('f')).currentWeight,22);
+});
+test('links: eight-charge stack split and rejoin on a container with an existing parent',async()=>{
+  await seedBags('outer');
+  await linkBag('outer','a');
+  const resources=Array.from({length:8},(_,i)=>({id:'r'+i,name:'Use '+i,current:1,maximum:1,reset:'dawn' as const,recovery:'all'}));
+  await env.withSecurityRulesDisabled(async ctx=>{
+    await ctx.firestore().doc(base+'/items/goods').update({resources,resourceVersion:1,resourceRevision:5});
+  });
+  await commitInventoryOperation(db(),'c','player',async read=>{
+    await read.bag('a');const original=(await read.item('goods'))!;await read.item('single');
+    return {items:new Map([['goods',{...original,quantity:2}],['single',{...original,id:'single',quantity:1,linkedBagId:'b'}]]),
+      bags:new Map([['a',{currentWeight:3,currentValue:30,currentVolume:3,itemCount:3}]])};
+  });
+  assert.equal((await loadBag('outer')).currentWeight,10);
+  await commitInventoryOperation(db(),'c','player',async read=>{
+    await read.bag('a');const original=(await read.item('goods'))!;await read.item('single');
+    return {items:new Map<string,InventoryItem|null>([['goods',{...original,quantity:3}],['single',null]]),
+      bags:new Map([['a',{currentWeight:6,currentValue:30,currentVolume:3,itemCount:3}]])};
+  });
+  assert.equal((await loadBag('outer')).currentWeight,7);
+  assert.equal((await loadBag('b')).parentLink,null);
+  assert.equal((await getDoc(doc(db(),base,'items','goods'))).data()?.resources.length,8);
+});
+
+test('links: bulk maintenance restore works across many inventories',async()=>{
+  const d=db('dm'), batch=writeBatch(d);
+  for(let n=0;n<28;n++){
+    const bagId='restored'+n;
+    batch.set(doc(d,base,'bags',bagId),{...bag(bagId),...(n%2===1?{parentLink:{bagId:'restored'+(n-1),itemId:'restore'+(n-1)}}:{currentWeight:6,linkedTotal:3,linkedWeights:{['restored'+(n+1)]:3},linkedDepths:{['restored'+(n+1)]:1}})});
+    batch.set(doc(d,base,'items','restore'+n),{...item('restore'+n),bagId,quantity:1,weightPerUnit:3,...(n%2===0?{linkedBagId:'restored'+(n+1)}:{})});
+  }
+  batch.update(doc(d,base),{maintenanceRevision:1});
+  await assertSucceeds(batch.commit());
+  assert.equal((await loadBag('restored27')).parentLink?.bagId,'restored26');
+});
+
+test('links: legacy DM inventories with capacity but no access map can be linked and detached',async()=>{
+  await env.withSecurityRulesDisabled(async ctx=>{
+    for(const id of ['legacyA','legacyB']) {
+      const {access, ...legacy}=bag(id);
+      await ctx.firestore().doc(base+'/bags/'+id).set(legacy);
+    }
+  });
+  await linkBag('legacyA','legacyB','legacyHolder','dm');
+  assert.equal((await loadBag('legacyA')).currentWeight,7);
+  await commitInventoryOperation(db('dm'),'c','dm',async read=>{
+    await read.bag('legacyA');
+    const i=(await read.item('legacyHolder'))!;
+    return {items:new Map([[i.id,{...i,linkedBagId:undefined}]]),bags:new Map([['legacyA',{}]])};
+  });
+  assert.equal((await loadBag('legacyA')).currentWeight,4);
 });

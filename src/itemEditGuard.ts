@@ -19,7 +19,7 @@ export function sameStoredValue(left: unknown, right: unknown): boolean {
 }
 
 const fieldLabels: Partial<Record<keyof InventoryItem, string>> = {
-  resources:'Ressourcen', name:'Name', quantity:'Menge', category:'Kategorie',
+  linkedBagId:'Inventarverknüpfung', resources:'Ressourcen', name:'Name', quantity:'Menge', category:'Kategorie',
   weightPerUnit:'Gewicht', volumePerUnit:'Volumen', valuePerUnit:'Wert',
   description:'Beschreibung', notes:'Notizen', bagId:'Inventar',
   imageUrl:'Bild', imageZoom:'Bildausschnitt', imagePositionX:'Bildausschnitt', imagePositionY:'Bildausschnitt',

@@ -1,4 +1,5 @@
 import { doc, runTransaction, type Firestore } from 'firebase/firestore';
+import { resolveLinks } from './inventoryLinks';
 import { itemResources, resourceError } from './resources';
 import type { Bag, Campaign, InventoryItem, AuditLogEntry } from './App';
 
@@ -73,7 +74,7 @@ export async function commitInventoryOperation(db: Firestore, campaignId: string
         return structuredClone(oldItems.get(id)!);
       },
     };
-    const plan = finalizePlan(await build(read), oldBags, oldItems, actor, Date.now());
+    const plan = finalizePlan(await resolveLinks(await build(read), read, oldItems), oldBags, oldItems, actor, Date.now());
     if ((plan.items?.size ?? 0) + plan.bags.size + (plan.audit ? 1 : 0) > 450) throw new Error('Zu viele Änderungen auf einmal (maximal 450). Bitte das Inventar aufteilen. Es wurde nichts geändert.');
     for (const [id, item] of plan.items ?? []) {
       if (!oldItems.has(id)) throw new Error('Gegenstand muss vor dem Ändern gelesen werden.');

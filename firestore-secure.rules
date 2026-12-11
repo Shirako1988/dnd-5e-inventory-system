@@ -39,7 +39,7 @@ service cloud.firestore {
     }
 
     function isApprovedMember(campaignId) {
-      return isMember(campaignId) && (currentMember(campaignId).role == "dm" || currentMember(campaignId).role == "player");
+      return isMember(campaignId) && currentMember(campaignId).role in ["dm","player"];
     }
 
     function isApprovedMemberAfter(campaignId) {
@@ -122,17 +122,122 @@ service cloud.firestore {
         && canWriteBagId(campaignId, data.lastTransferSourceBagId);
     }
 
-    function bagWithinCapacity(bag) {
-      // Nur Behälter haben harte serverseitige Gewicht-/Volumengrenzen. Inventare dürfen überladen werden.
-      return !(bag.kind == "container")
-        || (
-          (!(bag.maxWeight is number) || !(bag.currentWeight is number) || bag.currentWeight <= bag.maxWeight)
-          && (!(bag.maxVolume is number) || !(bag.currentVolume is number) || bag.currentVolume <= bag.maxVolume)
-        );
+    // Each child has one holder. Both directions must agree in the same commit.
+    function linked(b) {
+      return b.get("parentLink", null) != null || b.get("linkedWeights", {}).size() > 0;
+    }
+    function linkDepth(b) {
+      let values = b.get("linkedDepths", {}).values();
+      return values.hasAny([4]) ? 4 : values.hasAny([3]) ? 3 : values.hasAny([2]) ? 2 : values.size() > 0 ? 1 : 0;
+    }
+    function matchingLoad(parent, child, id) {
+      let d = linkDepth(child);
+      return parent.linkedWeights[id] == child.currentWeight && parent.linkedDepths[id] == d + 1 && d < 4;
+    }
+    function changedChild(c, id, parent, key) {
+      let child = getAfter(bagPath(c, key)).data;
+      return child.get("parentLink", null) != null && child.parentLink.bagId == id
+        ? matchingLoad(parent, child, key)
+        : !(key in parent.linkedWeights) && !(key in parent.linkedDepths);
+    }
+    function loadDelta(b, a, key) {
+      return a.linkedWeights.get(key, 0) - b.get("linkedWeights", {}).get(key, 0);
+    }
+    function near(x, y) {
+      return x - y < 0.00001 && y - x < 0.00001;
+    }
+    function validLoads(c, id, b, a) {
+      let keys = a.linkChanges;
+      let n = keys.size();
+      return keys is list && n <= 2 && keys.toSet().size() == n
+        && a.linkedWeights.diff(b.get("linkedWeights", {})).affectedKeys().hasOnly(keys)
+        && a.linkedDepths.diff(b.get("linkedDepths", {})).affectedKeys().hasOnly(keys)
+        && (n < 1 || changedChild(c, id, a, keys[0]))
+        && (n < 2 || changedChild(c, id, a, keys[1]))
+        && near(a.linkedTotal, b.get("linkedTotal", 0)
+          + (n > 0 ? loadDelta(b,a,keys[0]) : 0) + (n > 1 ? loadDelta(b,a,keys[1]) : 0));
+    }
+    function holderMatches(c, id, link) {
+      let holder = getAfter(itemPath(c,link.itemId)).data;
+      return holder.bagId == link.bagId && holder.get("linkedBagId","") == id && holder.quantity == 1;
+    }
+    function canControl(c, id) {
+      return isDm(c) || canWriteBagId(c, id);
+    }
+    function previousDetached(c, id, link) {
+      let oldPath = itemPath(c,link.itemId);
+      return canControl(c,link.bagId)
+        && !(id in getAfter(bagPath(c,link.bagId)).data.get("linkedWeights",{}))
+        && (!existsAfter(oldPath) || !holderMatches(c,id,link));
+    }
+    function visibility(bag) {
+      return bag.get("access", {}).get("targetMode", "dm");
+    }
+    function validParent(c, id, b, a) {
+      let prev = b.get("parentLink", null);
+      let next = a.get("parentLink", null);
+      return (prev == next || (
+        canControl(c, id)
+        && (prev == null || previousDetached(c,id,prev))
+        && (next == null || (
+          next is map && next.keys().hasOnly(["itemId","bagId"]) && next.bagId != id
+          && canControl(c,next.bagId) && holderMatches(c,id,next)
+          && (visibility(a) == "dm" || visibility(getAfter(bagPath(c,next.bagId)).data) != "dm")
+        ))))
+        && (next == null || matchingLoad(getAfter(bagPath(c,next.bagId)).data, a, id));
+    }
+    function safeCapacity(b,a) {
+      return a.get("kind", a.get("type","") == "dm" ? "container" : "inventory") != "container" || (
+        (!(a.get("maxWeight",null) is number) || a.get("currentWeight",0) <= a.maxWeight
+          || (b.get("kind","") == "container" && a.maxWeight == b.maxWeight && a.currentWeight <= b.currentWeight))
+        && (!(a.get("maxVolume",null) is number) || a.get("currentVolume",0) <= a.maxVolume
+          || (b.get("kind","") == "container" && a.maxVolume == b.maxVolume && a.currentVolume <= b.currentVolume)));
+    }
+    function validBagLinks(c,id,b,a) {
+      let changes = a.diff(b).affectedKeys();
+      let linkage = changes.hasAny(["linkedWeights","linkedDepths","linkedTotal","linkRevision","linkChanges","parentLink"]);
+      return safeCapacity(b,a)
+        && (!(linked(b) || linked(a)) ? !linkage
+          : (visibility(b) == visibility(a)
+            && (!(linkage || changes.hasAny(["currentWeight","currency","itemCount","currentVolume"]))
+              || (a.updatedBy == request.auth.uid && a.linkRevision == b.get("linkRevision",0)+1
+                && a.mutationVersion == b.get("mutationVersion",0)+1
+                && a.currentWeight is number && a.currentWeight >= a.get("linkedTotal",0)
+                && (!changes.hasAny(["linkedWeights","linkedDepths","linkedTotal"]) || validLoads(c,id,b,a))
+                && validParent(c,id,b,a)))));
+    }
+    // A player can propagate a verified load without gaining access to the
+    // parent's items, purse, limits or permissions.
+    function reflectedOnly() {
+      let b = resource.data;
+      let a = request.resource.data;
+      return a.diff(b).affectedKeys().hasOnly(["linkedWeights","linkedDepths","linkedTotal","linkChanges","linkRevision","currentWeight","mutationVersion","updatedAt","updatedBy"])
+        && a.linkChanges.size() > 0 && (a.linkedWeights != b.get("linkedWeights",{}) || a.linkedDepths != b.get("linkedDepths",{}))
+        && near(a.currentWeight - b.currentWeight, a.linkedTotal - b.get("linkedTotal",0));
+    }
+    function guardedMutation(c,id) {
+      let path = bagPath(c,id);
+      let before = get(path).data;
+      return !linked(before) || getAfter(path).data.get("linkRevision",0) == before.get("linkRevision",0)+1;
+    }
+    function itemPointsBack(c,id,item) {
+      return !("linkedBagId" in item) || (item.quantity == 1 && item.linkedBagId is string
+        && getAfter(bagPath(c,item.linkedBagId)).data.parentLink == {"bagId":item.bagId,"itemId":id});
+    }
+    function itemDetached(c,id,item) {
+      return !("linkedBagId" in item) ||
+        getAfter(bagPath(c,item.linkedBagId)).data.get("parentLink", null) != {"bagId":item.bagId,"itemId":id};
+    }
+    function safeItemChange(c,id,b,a) {
+      return !a.diff(b).affectedKeys().hasAny(["bagId","quantity","weightPerUnit","volumePerUnit","linkedBagId"]) ||
+        (guardedMutation(c,b.bagId)
+          && (a.bagId == b.bagId || guardedMutation(c,a.bagId))
+          && itemPointsBack(c,id,a)
+          && ((b.bagId == a.bagId && b.get("linkedBagId","") == a.get("linkedBagId","")) || itemDetached(c,id,b)));
     }
 
     function onlyCapacityChanged() {
-      return request.resource.data.diff(resource.data).affectedKeys().hasOnly(["currentWeight", "currentVolume", "currentValue", "itemCount", "updatedAt", "updatedBy", "mutationVersion", "resourceRevision"]);
+      return request.resource.data.diff(resource.data).affectedKeys().hasOnly(["currentWeight", "currentVolume", "currentValue", "itemCount", "updatedAt", "updatedBy", "mutationVersion", "resourceRevision", "linkRevision", "linkChanges", "linkedWeights", "linkedDepths", "linkedTotal", "parentLink"]);
     }
 
     function currencyMapOrEmpty(data) {
@@ -162,7 +267,7 @@ service cloud.firestore {
     }
 
     function onlyCurrencyChanged() {
-      return request.resource.data.diff(resource.data).affectedKeys().hasOnly(["currency", "currentWeight", "updatedAt", "updatedBy", "mutationVersion", "resourceRevision"]);
+      return request.resource.data.diff(resource.data).affectedKeys().hasOnly(["currency", "currentWeight", "updatedAt", "updatedBy", "mutationVersion", "resourceRevision", "linkRevision", "linkChanges", "linkedWeights", "linkedDepths", "linkedTotal", "parentLink"]);
     }
 
     function currencyDepositChanged() {
@@ -183,7 +288,7 @@ service cloud.firestore {
       let before = resource.data;
       // A sale or a purchase reversal raises the purse value. A purchase
       // lowers it and must increase the inventory count in the same commit.
-      return after.diff(before).affectedKeys().hasOnly(["currency", "currentWeight", "currentVolume", "currentValue", "itemCount", "updatedAt", "updatedBy", "mutationVersion", "resourceRevision"])
+      return after.diff(before).affectedKeys().hasOnly(["currency", "currentWeight", "currentVolume", "currentValue", "itemCount", "updatedAt", "updatedBy", "mutationVersion", "resourceRevision", "linkRevision", "linkChanges", "linkedWeights", "linkedDepths", "linkedTotal", "parentLink"])
         && validCurrency(after)
         && after.currentValue is number && after.currentValue >= 0
         && after.itemCount is number && after.itemCount >= 0
@@ -231,6 +336,14 @@ service cloud.firestore {
         && data.get("resourceVersion", 0) == 1
         && data.get("resourceRevision", 0) is int && data.resourceRevision > 0
         && data.quantity is int && data.quantity >= 0;
+    }
+    function canCreateItem(c, id, a) {
+      let role = currentMember(c).role;
+      return role in ["dm","player"]
+        && (role == "dm" || (a.updatedBy == request.auth.uid && a.quantity is number && a.quantity >= 0
+          && (canWriteBagId(c,a.bagId) || canDepositBagId(c,a.bagId))))
+        && ((guardedMutation(c,a.bagId) && itemPointsBack(c,id,a)) || (role == "dm" && maintenanceWrite(c)))
+        && resourceCreateSafe(c,a);
     }
     function resourceCreateSafe(campaignId, data) {
       return !resourceEnabled(data) || (resourceShape(data) && validResources(data.get("resources", [])));
@@ -323,6 +436,7 @@ service cloud.firestore {
         allow get, list: if isApprovedMember(campaignId) && (isDm(campaignId) || canTargetBagData(campaignId, resource.data));
 
         allow create: if isApprovedMemberAfter(campaignId)
+          && (!request.resource.data.keys().hasAny(["parentLink","linkedWeights","linkedDepths","linkedTotal","linkRevision","linkChanges"]) || maintenanceWrite(campaignId))
           && (
             isDmAfter(campaignId)
             || (
@@ -334,6 +448,7 @@ service cloud.firestore {
           );
 
         allow update: if isApprovedMember(campaignId)
+          && (validBagLinks(campaignId,bagId,resource.data,request.resource.data) || maintenanceWrite(campaignId))
           && (isDm(campaignId)
             || (canWriteBagData(campaignId, resource.data) && (
               request.resource.data.diff(resource.data).affectedKeys().hasOnly([
@@ -347,9 +462,10 @@ service cloud.firestore {
             ))
             || (canDepositBagData(campaignId, resource.data)
               && (onlyCapacityChanged() || currencyDepositChanged()))
+            || reflectedOnly()
           );
 
-        allow delete: if isDm(campaignId);
+        allow delete: if isDm(campaignId) && (!linked(resource.data) || maintenanceWrite(campaignId));
       }
 
       match /items/{itemId} {
@@ -358,26 +474,10 @@ service cloud.firestore {
         allow get: if isApprovedMember(campaignId) && (!exists(itemPath(campaignId, itemId)) || isDm(campaignId) || canOpenBagId(campaignId, resource.data.bagId) || canDepositBagId(campaignId, resource.data.bagId));
         allow list: if isApprovedMember(campaignId) && (isDm(campaignId) || canOpenBagId(campaignId, resource.data.bagId) || canDepositBagId(campaignId, resource.data.bagId));
 
-        allow create: if resourceCreateSafe(campaignId, request.resource.data) && isApprovedMember(campaignId)
-          && (
-            isDm(campaignId)
-            || (
-              request.resource.data.updatedBy == request.auth.uid
-              && request.resource.data.quantity is number
-              && request.resource.data.quantity >= 0
-              && (
-                canWriteBagId(campaignId, request.resource.data.bagId)
-                || canDepositBagId(campaignId, request.resource.data.bagId)
-                || (
-                  request.resource.data.lastTransferSourceBagId is string
-                  && canWriteBagId(campaignId, request.resource.data.lastTransferSourceBagId)
-                  && canDepositBagId(campaignId, request.resource.data.bagId)
-                )
-              )
-            )
-          );
+        allow create: if canCreateItem(campaignId, itemId, request.resource.data);
 
         allow update: if resourceUpdateSafe(campaignId, resource.data, request.resource.data) && isApprovedMember(campaignId)
+          && (safeItemChange(campaignId,itemId,resource.data,request.resource.data) || maintenanceWrite(campaignId))
           && (
             isDm(campaignId)
             || (
@@ -416,7 +516,9 @@ service cloud.firestore {
             )
           );
 
-        allow delete: if resourceDeleteSafe(campaignId, resource.data) && isApprovedMember(campaignId) && (isDm(campaignId) || canWriteBagId(campaignId, resource.data.bagId));
+        allow delete: if isApprovedMember(campaignId) && (maintenanceWrite(campaignId)
+          || (resourceDeleteSafe(campaignId, resource.data) && (isDm(campaignId) || canWriteBagId(campaignId, resource.data.bagId))
+            && guardedMutation(campaignId,resource.data.bagId) && itemDetached(campaignId,itemId,resource.data)));
       }
 
       match /auditLog/{logId} {

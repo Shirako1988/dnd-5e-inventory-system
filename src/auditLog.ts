@@ -37,6 +37,7 @@ const typeLabels: Record<string, string> = {
   campaign_backup_imported: 'Backup wiederhergestellt', campaign_trade_rates_updated: 'Handelskurs geändert',
   member_join_requested: 'Beitritt angefragt', member_approved: 'Spieler bestätigt', member_removed: 'Spieler entfernt',
   join_code_rotated: 'Beitrittscode erneuert', bag_created: 'Tasche erstellt', bag_updated: 'Tasche geändert', bag_deleted: 'Tasche gelöscht',
+  item_linked: 'Inventar verknüpft', item_unlinked: 'Verknüpfung gelöst',
   item_created: 'Item hinzugefügt', item_purchased: 'Item gekauft', item_undo: 'Item-Aktion rückgängig',
   item_updated: 'Item geändert', item_deleted: 'Item gelöscht', item_moved: 'Item übertragen', item_stacked: 'Items zusammengeführt',
   item_quantity_changed: 'Menge geändert', item_resource_used: 'Ressource verbraucht', item_resource_restored: 'Ressource wiederhergestellt',
